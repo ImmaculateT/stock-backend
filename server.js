@@ -1,40 +1,10 @@
-// ============================================================
-// Maricopa · Inventory + Orders Management API (MongoDB)
-// server.js — v1.1.0
-// ============================================================
-// NEW in 1.1.0 (all existing routes keep working unchanged):
-//   POST /inventory/bulk-movement        apply a whole receipt at once, all-or-nothing
-//   GET  /inventory/movements            movement history (newest first)
-//   POST /inventory/movements/:id/undo   reverse a movement
-//   Rate limit now also covers /inventory and /orders
-//   Metrics no longer create one key per item id
-// ============================================================
-// Run with: node server.js
-// Requires: npm install express cors helmet express-rate-limit mongodb
-// Optional: npm install compression
-// Env:
-//   MONGODB_URI (required)   MONGODB_DB   PORT   NODE_ENV
-//   CORS_ORIGINS (comma-separated, or "*")
-// ============================================================
-
 'use strict';
 
-// ============================================================
-// 1. DEPENDENCIES
-// ============================================================
-const express = require('express');
-const cors = require('cors');
-const helmet = require('helmet');
-const rateLimit = require('express-rate-limit');
 const path = require('path');
 const crypto = require('crypto');
-const { MongoClient } = require('mongodb');
-
-let compression = null;
-try { compression = require('compression'); } catch { /* optional */ }
 
 // ============================================================
-// 2. CONFIGURATION + VALIDATION
+// 1. CONFIGURATION
 // ============================================================
 function loadConfig(env = process.env) {
   const cfg = {
@@ -58,14 +28,12 @@ function loadConfig(env = process.env) {
     MAX_BULK_LINES: Number(env.MAX_BULK_LINES) || 200,
 
     VALID_CATEGORIES: Object.freeze([
-      'Ready-mix', 'Precast', 'Cement',
-      'Chemicals', 'Aggregates', 'Steel', 'Other'
+      'Ready-mix', 'Precast', 'Cement', 'Chemicals', 'Aggregates', 'Steel', 'Other'
     ]),
-
+    VALID_KINDS: Object.freeze(['raw', 'fin']),
     VALID_ORDER_STATUSES: Object.freeze([
       'pending', 'processing', 'shipped', 'delivered', 'cancelled'
     ]),
-
     VALID_MOVEMENT_TYPES: Object.freeze(['in', 'out']),
 
     CORS_ORIGINS: env.CORS_ORIGINS
@@ -75,26 +43,19 @@ function loadConfig(env = process.env) {
 
   cfg.IS_PROD = cfg.NODE_ENV === 'production';
 
-  if (!Number.isFinite(cfg.PORT) || cfg.PORT <= 0 || cfg.PORT > 65535) {
-    throw new Error(`Invalid PORT: ${env.PORT}`);
-  }
-  if (!Number.isFinite(cfg.SHUTDOWN_TIMEOUT_MS) || cfg.SHUTDOWN_TIMEOUT_MS < 1000) {
-    throw new Error('SHUTDOWN_TIMEOUT_MS must be >= 1000');
-  }
+  if (cfg.PORT <= 0 || cfg.PORT > 65535) throw new Error(`Invalid PORT: ${env.PORT}`);
+  if (cfg.SHUTDOWN_TIMEOUT_MS < 1000) throw new Error('SHUTDOWN_TIMEOUT_MS must be >= 1000');
   if (!cfg.MONGODB_URI) {
     throw new Error('MONGODB_URI is required. Set it in your environment variables.');
   }
   if (!/^mongodb(\+srv)?:\/\//.test(cfg.MONGODB_URI)) {
     throw new Error('MONGODB_URI must start with mongodb:// or mongodb+srv://');
   }
-
   return Object.freeze(cfg);
 }
 
-const CONFIG = loadConfig();
-
 // ============================================================
-// 3. STRUCTURED LOGGER + METRICS
+// 2. LOGGER + METRICS
 // ============================================================
 function createLogger(isProd) {
   const write = (level, msg, meta = {}) => {
@@ -105,344 +66,329 @@ function createLogger(isProd) {
         (Object.keys(meta).length ? ' ' + JSON.stringify(meta) : '');
     (level === 'error' ? console.error : console.log)(line);
   };
-
   return {
-    info:  (msg, meta) => write('info',  msg, meta),
-    warn:  (msg, meta) => write('warn',  msg, meta),
-    error: (msg, meta) => write('error', msg, meta),
-    debug: (msg, meta) => { if (!isProd) write('debug', msg, meta); }
+    info: (m, x) => write('info', m, x),
+    warn: (m, x) => write('warn', m, x),
+    error: (m, x) => write('error', m, x),
+    debug: (m, x) => { if (!isProd) write('debug', m, x); }
   };
 }
 
 function createMetrics() {
   const counters = new Map();
   const histograms = new Map();
-
-  const bump = (key, by = 1) => counters.set(key, (counters.get(key) || 0) + by);
-
-  const record = (key, value) => {
-    if (!histograms.has(key)) {
-      histograms.set(key, { count: 0, sum: 0, min: Infinity, max: -Infinity });
-    }
-    const h = histograms.get(key);
-    h.count += 1;
-    h.sum += value;
-    if (value < h.min) h.min = value;
-    if (value > h.max) h.max = value;
-  };
-
   return {
-    increment: bump,
-    observe: record,
-    snapshot: () => ({
-      counters: Object.fromEntries(counters),
-      histograms: Object.fromEntries(
-        [...histograms.entries()].map(([k, h]) => [
-          k,
-          {
-            count: h.count,
-            avg: h.count ? h.sum / h.count : 0,
-            min: h.min === Infinity ? 0 : h.min,
-            max: h.max === -Infinity ? 0 : h.max
-          }
-        ])
-      )
-    })
+    increment(key, by = 1) { counters.set(key, (counters.get(key) || 0) + by); },
+    observe(key, value) {
+      const h = histograms.get(key) || { count: 0, sum: 0, min: Infinity, max: -Infinity };
+      h.count += 1; h.sum += value;
+      h.min = Math.min(h.min, value); h.max = Math.max(h.max, value);
+      histograms.set(key, h);
+    },
+    snapshot() {
+      return {
+        counters: Object.fromEntries(counters),
+        histograms: Object.fromEntries([...histograms].map(([k, h]) => [k, {
+          count: h.count,
+          avg: h.count ? h.sum / h.count : 0,
+          min: h.min === Infinity ? 0 : h.min,
+          max: h.max === -Infinity ? 0 : h.max
+        }]))
+      };
+    }
   };
 }
 
 // ============================================================
-// 4. MONGODB CLIENT
+// 3. MONGODB CLIENT (driver is loaded only when needed)
 // ============================================================
 function createMongoClient(config, logger) {
+  const { MongoClient } = require('mongodb');
   const client = new MongoClient(config.MONGODB_URI, {
     serverSelectionTimeoutMS: config.MONGO_CONNECT_TIMEOUT_MS,
     maxPoolSize: 20,
     retryWrites: true
   });
-
-  let connectPromise = null;
+  let connecting = null;
   let closed = false;
 
   async function getClient() {
     if (closed) throw new Error('Mongo client is closed');
-    if (!connectPromise) {
-      connectPromise = client.connect()
-        .then(() => {
-          logger.info('MongoDB connected', {
-            db: config.MONGODB_DB,
-            host: (() => {
-              try {
-                return new URL(
-                  config.MONGODB_URI
-                    .replace('mongodb+srv://', 'https://')
-                    .replace('mongodb://', 'http://')
-                ).host;
-              } catch { return 'unknown'; }
-            })()
-          });
-          return client;
-        })
+    if (!connecting) {
+      connecting = client.connect()
+        .then(() => { logger.info('MongoDB connected', { db: config.MONGODB_DB }); return client; })
         .catch(err => {
-          connectPromise = null;
+          connecting = null;
           logger.error('MongoDB connection failed', { error: err.message });
           throw err;
         });
     }
-    return connectPromise;
+    return connecting;
   }
 
   return {
-    async db() {
-      const c = await getClient();
-      return c.db(config.MONGODB_DB);
-    },
-    async close() {
-      closed = true;
-      try { await client.close(); } catch (_) { /* ignore */ }
-    },
-    raw: client
+    async db() { return (await getClient()).db(config.MONGODB_DB); },
+    async close() { closed = true; try { await client.close(); } catch (_) { /* ignore */ } }
   };
 }
 
 // ============================================================
-// 5. MONGODB REPOSITORY
+// 4. REPOSITORIES
 // ============================================================
 function escapeRegex(str) {
   return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-// Works with both driver styles (v5 returns { value }, v6 returns the document)
+// Driver v5 returns { value }, v6+ returns the document itself
 function unwrap(result) {
   if (result && Object.prototype.hasOwnProperty.call(result, 'value')) return result.value || null;
   return result || null;
 }
 
 function createMongoRepository(collectionName, mongo, config, logger, label) {
+  const coll = async () => (await mongo.db()).collection(collectionName);
+
+  // Index problems should be loud but must never stop the API from starting
+  async function safeIndex(c, spec, options, critical) {
+    try {
+      await c.createIndex(spec, options);
+    } catch (err) {
+      if (critical && ![85, 86].includes(err.code) && err.code !== 11000) throw err;
+      logger.warn(`Index skipped on ${label}`, { spec: JSON.stringify(spec), error: err.message });
+    }
+  }
+
   return {
     async ensure() {
-      try {
-        const db = await mongo.db();
-        const coll = db.collection(collectionName);
-
-        if (label === 'inventory') {
-          await coll.createIndex({ sku: 1 }, { unique: true });
-          await coll.createIndex({ name: 1 });
-          await coll.createIndex({ category: 1 });
-        }
-
-        if (label === 'orders') {
-          // Unique reference only when non-empty string (frontend sends "" when blank)
-          await coll.createIndex(
-            { reference: 1 },
-            {
-              unique: true,
-              name: 'reference_1',
-              partialFilterExpression: { reference: { $type: 'string', $gt: '' } }
-            }
-          );
-          await coll.createIndex({ status: 1 });
-          await coll.createIndex({ date: -1 });
-          await coll.createIndex({ customer: 1 });
-        }
-
-        await coll.createIndex({ id: 1 }, { unique: true });
-        await coll.createIndex({ createdAt: -1 });
-
-        logger.info(`MongoDB ${label} collection ready`, { collection: collectionName });
-      } catch (err) {
-        logger.error(`MongoDB ${label} ensure() failed`, { error: err.message });
-        throw err;
+      const c = await coll();
+      await safeIndex(c, { id: 1 }, { unique: true }, true);
+      await safeIndex(c, { createdAt: -1 }, {});
+      if (label === 'inventory') {
+        await safeIndex(c, { sku: 1 }, { unique: true });
+        await safeIndex(c, { name: 1 }, {});
+        await safeIndex(c, { category: 1 }, {});
       }
+      if (label === 'orders') {
+        await safeIndex(c, { reference: 1 }, {
+          unique: true,
+          name: 'reference_1',
+          partialFilterExpression: { reference: { $type: 'string', $gt: '' } }
+        });
+        await safeIndex(c, { status: 1 }, {});
+        await safeIndex(c, { date: -1 }, {});
+        await safeIndex(c, { customer: 1 }, {});
+      }
+      logger.info(`MongoDB ${label} collection ready`, { collection: collectionName });
     },
 
     async readAll(limit = 0) {
-      const db = await mongo.db();
-      let cursor = db.collection(collectionName)
-        .find({}, { projection: { _id: 0 } })
-        .sort({ createdAt: -1 });
+      let cursor = (await coll()).find({}, { projection: { _id: 0 } }).sort({ createdAt: -1 });
       if (limit > 0) cursor = cursor.limit(limit);
       return cursor.toArray();
     },
 
     async findById(id) {
-      const db = await mongo.db();
-      return db.collection(collectionName).findOne({ id }, { projection: { _id: 0 } });
+      return (await coll()).findOne({ id }, { projection: { _id: 0 } });
+    },
+
+    async findBySku(sku) {
+      return (await coll()).findOne(
+        { sku: { $regex: '^' + escapeRegex(sku) + '$', $options: 'i' } },
+        { projection: { _id: 0 } }
+      );
     },
 
     async create(item) {
-      const db = await mongo.db();
-      const doc = { ...item };
-      await db.collection(collectionName).insertOne(doc);
+      await (await coll()).insertOne({ ...item });   // copy: the driver adds _id to what it inserts
       return item;
     },
 
     async update(id, patch) {
-      const db = await mongo.db();
-      const result = await db.collection(collectionName).findOneAndUpdate(
-        { id },
-        { $set: patch },
-        { returnDocument: 'after', projection: { _id: 0 } }
-      );
-      return unwrap(result);
+      return unwrap(await (await coll()).findOneAndUpdate(
+        { id }, { $set: patch }, { returnDocument: 'after', projection: { _id: 0 } }
+      ));
     },
 
-    // Atomic stock change: $inc quantity by delta, optionally $set other fields.
-    // If minQty > 0 the change only happens when quantity >= minQty (prevents negative stock).
-    // Returns the updated document, or null if the item is missing / stock too low.
+    // Atomic stock change. With minQty > 0 the change only happens when
+    // quantity >= minQty, so stock can never go negative.
     async adjust(id, delta, set = {}, minQty = 0) {
-      const db = await mongo.db();
       const filter = { id };
       if (minQty > 0) filter.quantity = { $gte: minQty };
-      const result = await db.collection(collectionName).findOneAndUpdate(
-        filter,
-        { $inc: { quantity: delta }, $set: set },
+      return unwrap(await (await coll()).findOneAndUpdate(
+        filter, { $inc: { quantity: delta }, $set: set },
         { returnDocument: 'after', projection: { _id: 0 } }
-      );
-      return unwrap(result);
+      ));
     },
 
-    // Atomically update a document only if it is not already marked undone
+    // Update a document only if it is not already marked undone
     async claim(id, patch) {
-      const db = await mongo.db();
-      const result = await db.collection(collectionName).findOneAndUpdate(
-        { id, undone: { $ne: true } },
-        { $set: patch },
+      return unwrap(await (await coll()).findOneAndUpdate(
+        { id, undone: { $ne: true } }, { $set: patch },
         { returnDocument: 'after', projection: { _id: 0 } }
-      );
-      return unwrap(result);
+      ));
     },
 
     async remove(id) {
-      const db = await mongo.db();
-      const result = await db.collection(collectionName).findOneAndDelete(
-        { id },
-        { projection: { _id: 0 } }
-      );
-      return unwrap(result);
+      return unwrap(await (await coll()).findOneAndDelete({ id }, { projection: { _id: 0 } }));
     },
 
-    async clear() {
-      const db = await mongo.db();
-      await db.collection(collectionName).deleteMany({});
-    },
-
-    async count() {
-      const db = await mongo.db();
-      return db.collection(collectionName).countDocuments();
-    }
+    async clear() { await (await coll()).deleteMany({}); },
+    async count() { return (await coll()).countDocuments(); },
+    async ping() { await (await mongo.db()).command({ ping: 1 }); }
   };
 }
 
-// ============================================================
-// 6. IN-MEMORY REPOSITORY (fallback / tests)
-// ============================================================
+// In-memory twin of the repository: used for tests and local demos
 function createMemoryRepository(label, logger) {
   const items = new Map();
-
   return {
     async ensure() { logger.info(`Memory ${label} repository ready`); },
     async readAll(limit = 0) {
-      const all = [...items.values()].sort(
-        (a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0)
-      );
+      const all = [...items.values()].sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0));
       return limit > 0 ? all.slice(0, limit) : all;
     },
     async findById(id) { return items.get(id) || null; },
+    async findBySku(sku) {
+      const s = String(sku).toLowerCase();
+      return [...items.values()].find(i => String(i.sku || '').toLowerCase() === s) || null;
+    },
     async create(item) {
-      if (items.has(item.id)) throw new Error(`${label} item already exists`);
+      if (items.has(item.id)) { const e = new Error('duplicate'); e.code = 11000; throw e; }
       items.set(item.id, { ...item });
       return item;
     },
     async update(id, patch) {
-      const existing = items.get(id);
-      if (!existing) return null;
-      const updated = { ...existing, ...patch };
-      items.set(id, updated);
-      return updated;
+      const cur = items.get(id);
+      if (!cur) return null;
+      const next = { ...cur, ...patch };
+      items.set(id, next);
+      return next;
     },
     async adjust(id, delta, set = {}, minQty = 0) {
-      const existing = items.get(id);
-      if (!existing) return null;
-      const current = Number(existing.quantity) || 0;
-      if (minQty > 0 && current < minQty) return null;
-      const updated = { ...existing, ...set, quantity: current + delta };
-      items.set(id, updated);
-      return updated;
+      const cur = items.get(id);
+      if (!cur) return null;
+      const qty = Number(cur.quantity) || 0;
+      if (minQty > 0 && qty < minQty) return null;
+      const next = { ...cur, ...set, quantity: qty + delta };
+      items.set(id, next);
+      return next;
     },
     async claim(id, patch) {
-      const existing = items.get(id);
-      if (!existing || existing.undone) return null;
-      const updated = { ...existing, ...patch };
-      items.set(id, updated);
-      return updated;
+      const cur = items.get(id);
+      if (!cur || cur.undone) return null;
+      const next = { ...cur, ...patch };
+      items.set(id, next);
+      return next;
     },
     async remove(id) {
-      const existing = items.get(id);
-      if (!existing) return null;
+      const cur = items.get(id);
+      if (!cur) return null;
       items.delete(id);
-      return existing;
+      return cur;
     },
     async clear() { items.clear(); },
-    async count() { return items.size; }
+    async count() { return items.size; },
+    async ping() { /* always healthy */ }
   };
 }
 
 // ============================================================
-// 7. VALIDATION HELPERS
+// 5. VALIDATION HELPERS
 // ============================================================
-function isObject(value) {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
+const isObject = v => v !== null && typeof v === 'object' && !Array.isArray(v);
 
 function cleanString(value, maxLength = 200) {
-  if (typeof value !== 'string') return '';
-  return value.trim().slice(0, maxLength);
+  if (typeof value === 'number' && Number.isFinite(value)) value = String(value);   // numeric SKUs
+  return typeof value === 'string' ? value.trim().slice(0, maxLength) : '';
 }
 
 function toNumber(value, fallback = 0) {
-  const number = Number(value);
-  return Number.isFinite(number) ? number : fallback;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : fallback;
 }
 
-function round6(n) {
-  return Math.round(n * 1e6) / 1e6;
-}
-
-function isValidDateString(s) {
-  return typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s);
-}
-
-function makeId() {
-  return crypto.randomUUID();
-}
+const round6 = n => Math.round(n * 1e6) / 1e6;
+const isValidDateString = s => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s);
+const makeId = () => crypto.randomUUID();
+const nowIso = () => new Date().toISOString();
 
 function makeReference() {
-  const date = new Date();
-  const year = date.getFullYear().toString().slice(-2);
-  const month = String(date.getMonth() + 1).padStart(2, '0');
-  const day = String(date.getDate()).padStart(2, '0');
-  const random = crypto.randomBytes(3).toString('hex').toUpperCase();
-  return `MAR-${year}${month}${day}-${random}`;
+  const d = new Date();
+  return 'MAR-' + String(d.getFullYear()).slice(-2) +
+    String(d.getMonth() + 1).padStart(2, '0') + String(d.getDate()).padStart(2, '0') +
+    '-' + crypto.randomBytes(3).toString('hex').toUpperCase();
 }
 
-// ============================================================
-// 8. ROUTERS — mounted at both /api/* and /
-// ============================================================
-function buildInventoryRouter({ inventoryRepo, movementsRepo, config, logger }) {
-  const router = express.Router();
+// Service results: { status, body }. Routers only translate them to HTTP.
+const reply = (body, status = 200) => ({ status, body });
+const problem = (status, error, details) => ({ status, body: details ? { error, details } : { error } });
 
-  // ---------- stock-movement helpers (all-or-nothing) ----------
+// ============================================================
+// 6. INVENTORY SERVICE
+// ============================================================
+const ITEM_STRINGS = { name: 150, sku: 80, description: 1000, supplier: 150, location: 150, notes: 1000, unit: 40 };
+const ITEM_NUMBERS = { quantity: 0, price: 0, threshold: 10 };   // field: default
+
+// Reads the item fields out of a request body. partial=true (PUT) only
+// touches the fields that were actually sent.
+function parseItem(body, config, partial) {
+  const errors = [];
+  const out = {};
+
+  for (const [field, max] of Object.entries(ITEM_STRINGS)) {
+    if (body[field] !== undefined) out[field] = cleanString(body[field], max);
+  }
+  for (const [field, fallback] of Object.entries(ITEM_NUMBERS)) {
+    const raw = body[field];
+    if (raw === undefined) continue;
+    if (raw === null || raw === '') { out[field] = fallback; continue; }
+    const n = Number(raw);
+    if (!Number.isFinite(n)) { errors.push(`${field} must be a number`); continue; }
+    out[field] = Math.max(0, n);
+  }
+  if (body.category !== undefined) out.category = cleanString(body.category, 80);
+  if (body.kind !== undefined) out.kind = cleanString(body.kind, 10).toLowerCase();
+
+  if ('name' in out && !out.name) errors.push('name cannot be empty');
+  if ('sku' in out && !out.sku) errors.push('sku cannot be empty');
+  if ('category' in out && !config.VALID_CATEGORIES.includes(out.category)) {
+    errors.push(`category must be one of: ${config.VALID_CATEGORIES.join(', ')}`);
+  }
+  if ('kind' in out && !config.VALID_KINDS.includes(out.kind)) {
+    errors.push(`kind must be one of: ${config.VALID_KINDS.join(', ')}`);
+  }
+
+  if (!partial) {
+    if (!('name' in out)) errors.push('name is required');
+    if (!('sku' in out)) errors.push('sku is required');
+    if (!('category' in out)) errors.push('category is required');
+    out.description = out.description || '';
+    out.supplier = out.supplier || '';
+    out.location = out.location || '';
+    out.notes = out.notes || '';
+    out.kind = out.kind || 'raw';
+    for (const [field, fallback] of Object.entries(ITEM_NUMBERS)) {
+      if (out[field] === undefined) out[field] = fallback;
+    }
+  }
+  if ('unit' in out || !partial) out.unit = out.unit || 'units';
+  return { value: out, errors };
+}
+
+function createInventoryService({ inventoryRepo, movementsRepo, config, logger }) {
+  const skuTaken = async (sku, exceptId) => {
+    const hit = await inventoryRepo.findBySku(sku);
+    return hit && hit.id !== exceptId ? hit : null;
+  };
+
+  // ---- all-or-nothing stock operations ----
   // ops: [{ id, delta, price?, priceBefore? }]
   async function rollback(done) {
     for (const d of [...done].reverse()) {
-      const set = { updatedAt: new Date().toISOString() };
+      const set = { updatedAt: nowIso() };
       if (d.op.price !== undefined) set.price = d.op.priceBefore;
-      try {
-        await inventoryRepo.adjust(d.op.id, -d.op.delta, set, 0);
-      } catch (err) {
-        logger.error('Rollback step failed', { id: d.op.id, error: err.message });
-      }
+      try { await inventoryRepo.adjust(d.op.id, -d.op.delta, set, 0); }
+      catch (err) { logger.error('Rollback step failed', { id: d.op.id, error: err.message }); }
     }
   }
 
@@ -450,14 +396,10 @@ function buildInventoryRouter({ inventoryRepo, movementsRepo, config, logger }) 
     const done = [];
     try {
       for (const op of ops) {
-        const set = { updatedAt: new Date().toISOString() };
+        const set = { updatedAt: nowIso() };
         if (op.price !== undefined) set.price = op.price;
-        const minQty = op.delta < 0 ? -op.delta : 0;
-        const after = await inventoryRepo.adjust(op.id, op.delta, set, minQty);
-        if (!after) {
-          await rollback(done);
-          return { ok: false, failedId: op.id };
-        }
+        const after = await inventoryRepo.adjust(op.id, op.delta, set, op.delta < 0 ? -op.delta : 0);
+        if (!after) { await rollback(done); return { ok: false, failedId: op.id }; }
         done.push({ op, after });
       }
       return { ok: true, done };
@@ -467,86 +409,84 @@ function buildInventoryRouter({ inventoryRepo, movementsRepo, config, logger }) 
     }
   }
 
-  // ---------- movement history & undo (must be before '/:id') ----------
-  router.get('/movements', async (req, res, next) => {
-    try {
-      const limit = Math.min(200, Math.max(1, toNumber(req.query.limit, 50)));
-      res.json(await movementsRepo.readAll(limit));
-    } catch (err) { next(err); }
-  });
-
-  router.post('/movements/:id/undo', async (req, res, next) => {
-    try {
-      const movement = await movementsRepo.findById(req.params.id);
-      if (!movement) return res.status(404).json({ error: 'Movement not found' });
-      if (movement.undone) return res.status(409).json({ error: 'This movement was already undone' });
-
-      // Build reverse operations
-      const ops = [];
-      const problems = [];
-      for (const line of movement.lines || []) {
-        const item = await inventoryRepo.findById(line.itemId);
-        if (!item) { problems.push(`${line.name} no longer exists`); continue; }
-        const delta = movement.type === 'in' ? -line.quantity : line.quantity;
-        const restorePrice = line.priceUpdated && Number(item.price) === Number(line.unitPrice);
-        ops.push({
-          id: item.id,
-          delta,
-          price: restorePrice ? line.priceBefore : undefined,
-          priceBefore: item.price
-        });
-        if (delta < 0 && (Number(item.quantity) || 0) < -delta) {
-          problems.push(`${item.name}: only ${Number(item.quantity) || 0} left, cannot remove ${-delta}`);
-        }
+  return {
+    async list(query) {
+      let items = await inventoryRepo.readAll();
+      const search = cleanString(query.search, 100).toLowerCase();
+      const category = cleanString(query.category, 100);
+      const kind = cleanString(query.kind, 10).toLowerCase();
+      if (search) {
+        items = items.filter(i => ['name', 'sku', 'description', 'supplier']
+          .some(f => String(i[f] || '').toLowerCase().includes(search)));
       }
-      if (problems.length) {
-        return res.status(409).json({ error: 'Cannot undo this movement', details: problems });
+      if (category) items = items.filter(i => i.category === category);
+      if (kind) items = items.filter(i => (i.kind || 'raw') === kind);
+      return reply(items);   // the frontends expect a bare array
+    },
+
+    async get(id) {
+      const item = await inventoryRepo.findById(id);
+      return item ? reply(item) : problem(404, 'Inventory item not found');
+    },
+
+    async create(body) {
+      if (!isObject(body)) return problem(400, 'Invalid request body', ['Body must be a JSON object']);
+      const { value, errors } = parseItem(body, config, false);
+      if (errors.length) return problem(400, 'Validation failed', errors);
+      if (await skuTaken(value.sku)) {
+        return problem(409, `SKU "${value.sku}" already exists`, ['sku must be unique']);
       }
-
-      // Claim first so a double-click cannot undo twice
-      const claimed = await movementsRepo.claim(movement.id, {
-        undone: true,
-        undoneAt: new Date().toISOString()
-      });
-      if (!claimed) return res.status(409).json({ error: 'This movement was already undone' });
-
-      const result = await applyOps(ops);
-      if (!result.ok) {
-        await movementsRepo.update(movement.id, { undone: false, undoneAt: null });
-        return res.status(409).json({
-          error: 'Stock changed while undoing. Nothing was changed — please retry.'
-        });
+      const item = { id: makeId(), ...value, createdAt: nowIso(), updatedAt: nowIso() };
+      try { await inventoryRepo.create(item); }
+      catch (err) {
+        if (err.code === 11000) return problem(409, `SKU "${value.sku}" already exists`, ['sku must be unique']);
+        throw err;
       }
+      return reply(item, 201);
+    },
 
-      res.json({
-        success: true,
-        movement: claimed,
-        items: result.done.map(d => d.after)
-      });
-    } catch (err) { next(err); }
-  });
-
-  // ---------- bulk movement (receipt scanner) ----------
-  // Body: { type: 'in'|'out', reference?, note?, source?,
-  //         lines: [{ id, quantity, price?, updatePrice? }] }
-  router.post('/bulk-movement', async (req, res, next) => {
-    try {
-      const body = req.body;
-      if (!isObject(body)) {
-        return res.status(400).json({ error: 'Invalid request body', details: ['Body must be a JSON object'] });
+    async update(id, body) {
+      if (!isObject(body)) return problem(400, 'Invalid request body', ['Body must be a JSON object']);
+      const { value, errors } = parseItem(body, config, true);
+      if (errors.length) return problem(400, 'Validation failed', errors);
+      if (value.sku && await skuTaken(value.sku, id)) {
+        return problem(409, `SKU "${value.sku}" already exists`, ['sku must be unique']);
       }
+      value.updatedAt = nowIso();
+      try {
+        const updated = await inventoryRepo.update(id, value);
+        return updated ? reply(updated) : problem(404, 'Inventory item not found');
+      } catch (err) {
+        if (err.code === 11000) return problem(409, 'SKU already exists', ['sku must be unique']);
+        throw err;
+      }
+    },
+
+    async remove(id) {
+      const deleted = await inventoryRepo.remove(id);
+      return deleted ? reply(deleted) : problem(404, 'Inventory item not found');
+    },
+
+    async clear() { await inventoryRepo.clear(); return reply(undefined, 204); },
+
+    async history(query) {
+      const limit = Math.min(200, Math.max(1, toNumber(query.limit, 50)));
+      return reply(await movementsRepo.readAll(limit));
+    },
+
+    // Body: { type:'in'|'out', reference?, note?, source?,
+    //         lines:[{ id, quantity, price?, updatePrice? }] }
+    async bulkMovement(body) {
+      if (!isObject(body)) return problem(400, 'Invalid request body', ['Body must be a JSON object']);
 
       const errors = [];
       const type = cleanString(body.type, 10);
       if (!config.VALID_MOVEMENT_TYPES.includes(type)) errors.push("type must be 'in' or 'out'");
-      if (!Array.isArray(body.lines) || !body.lines.length) {
-        errors.push('lines must be a non-empty array');
-      } else if (body.lines.length > config.MAX_BULK_LINES) {
-        errors.push(`lines cannot exceed ${config.MAX_BULK_LINES}`);
-      }
-      if (errors.length) return res.status(400).json({ error: 'Validation failed', details: errors });
+      if (!Array.isArray(body.lines) || !body.lines.length) errors.push('lines must be a non-empty array');
+      else if (body.lines.length > config.MAX_BULK_LINES) errors.push(`lines cannot exceed ${config.MAX_BULK_LINES}`);
+      if (errors.length) return problem(400, 'Validation failed', errors);
 
-      // Merge duplicate items so one item is only changed once
+      // Merge duplicate items so each item changes only once
       const merged = new Map();
       body.lines.forEach((line, i) => {
         if (!isObject(line)) { errors.push(`lines[${i}] must be an object`); return; }
@@ -566,13 +506,10 @@ function buildInventoryRouter({ inventoryRepo, movementsRepo, config, logger }) 
         if (line.updatePrice === true) entry.updatePrice = true;
         merged.set(id, entry);
       });
-      if (errors.length) return res.status(400).json({ error: 'Validation failed', details: errors });
+      if (errors.length) return problem(400, 'Validation failed', errors);
 
-      // Load items and validate before touching anything
-      const missing = [];
-      const insufficient = [];
-      const ops = [];
-      const lines = [];
+      // Check everything before touching anything
+      const missing = [], insufficient = [], ops = [], lines = [];
       for (const entry of merged.values()) {
         const item = await inventoryRepo.findById(entry.id);
         if (!item) { missing.push(`item ${entry.id} not found`); continue; }
@@ -589,25 +526,17 @@ function buildInventoryRouter({ inventoryRepo, movementsRepo, config, logger }) 
           priceBefore: item.price
         });
         lines.push({
-          itemId: item.id,
-          sku: item.sku,
-          name: item.name,
-          unit: item.unit || 'units',
+          itemId: item.id, sku: item.sku, name: item.name, unit: item.unit || 'units',
           quantity: entry.quantity,
           unitPrice: entry.unitPrice !== undefined ? entry.unitPrice : null,
-          priceBefore: item.price,
-          priceUpdated: !!setPrice
+          priceBefore: item.price, priceUpdated: !!setPrice
         });
       }
-      if (missing.length) return res.status(404).json({ error: 'Some items were not found', details: missing });
-      if (insufficient.length) return res.status(409).json({ error: 'Insufficient stock', details: insufficient });
+      if (missing.length) return problem(404, 'Some items were not found', missing);
+      if (insufficient.length) return problem(409, 'Insufficient stock', insufficient);
 
       const result = await applyOps(ops);
-      if (!result.ok) {
-        return res.status(409).json({
-          error: 'Stock changed while saving. Nothing was updated — please retry.'
-        });
-      }
+      if (!result.ok) return problem(409, 'Stock changed while saving. Nothing was updated — please retry.');
 
       lines.forEach((line, i) => {
         line.after = round6(Number(result.done[i].after.quantity) || 0);
@@ -615,440 +544,226 @@ function buildInventoryRouter({ inventoryRepo, movementsRepo, config, logger }) 
       });
 
       const movement = {
-        id: makeId(),
-        type,
+        id: makeId(), type,
         reference: cleanString(body.reference, 100),
         note: cleanString(body.note, 1000),
         source: cleanString(body.source, 50) || 'api',
-        lines,
-        undone: false,
-        createdAt: new Date().toISOString()
+        lines, undone: false, createdAt: nowIso()
       };
+      try { await movementsRepo.create(movement); }
+      catch (err) { await rollback(result.done); throw err; }
 
-      try {
-        await movementsRepo.create(movement);
-      } catch (err) {
-        await rollback(result.done);
-        throw err;
-      }
+      return reply({ success: true, movement, items: result.done.map(d => d.after) }, 201);
+    },
 
-      res.status(201).json({
-        success: true,
-        movement,
-        items: result.done.map(d => d.after)
-      });
-    } catch (err) { next(err); }
-  });
+    async undo(movementId) {
+      const movement = await movementsRepo.findById(movementId);
+      if (!movement) return problem(404, 'Movement not found');
+      if (movement.undone) return problem(409, 'This movement was already undone');
 
-  // ---------- standard CRUD ----------
-
-  // GET /inventory  — frontend expects a bare array
-  router.get('/', async (req, res, next) => {
-    try {
-      let items = await inventoryRepo.readAll();
-
-      const search = cleanString(req.query.search, 100).toLowerCase();
-      const category = cleanString(req.query.category, 100);
-
-      if (search) {
-        items = items.filter(item =>
-          String(item.name || '').toLowerCase().includes(search) ||
-          String(item.sku || '').toLowerCase().includes(search) ||
-          String(item.description || '').toLowerCase().includes(search) ||
-          String(item.supplier || '').toLowerCase().includes(search)
-        );
-      }
-      if (category) {
-        items = items.filter(item => item.category === category);
-      }
-
-      res.json(items);
-    } catch (err) { next(err); }
-  });
-
-  router.get('/:id', async (req, res, next) => {
-    try {
-      const item = await inventoryRepo.findById(req.params.id);
-      if (!item) return res.status(404).json({ error: 'Inventory item not found' });
-      res.json(item);
-    } catch (err) { next(err); }
-  });
-
-  // POST /inventory
-  router.post('/', async (req, res, next) => {
-    try {
-      const body = req.body;
-      if (!isObject(body)) {
-        return res.status(400).json({ error: 'Invalid request body', details: ['Body must be a JSON object'] });
-      }
-
-      const name = cleanString(body.name, 150);
-      const sku = cleanString(body.sku, 80);
-      const category = cleanString(body.category, 80);
-
-      const errors = [];
-      if (!name) errors.push('name is required');
-      if (!sku) errors.push('sku is required');
-      if (!category) errors.push('category is required');
-      if (category && !config.VALID_CATEGORIES.includes(category)) {
-        errors.push(`category must be one of: ${config.VALID_CATEGORIES.join(', ')}`);
-      }
-      if (errors.length) {
-        return res.status(400).json({ error: 'Validation failed', details: errors });
-      }
-
-      const item = {
-        id: makeId(),
-        name,
-        sku,
-        category,
-        description: cleanString(body.description, 1000),
-        quantity: Math.max(0, toNumber(body.quantity)),
-        unit: cleanString(body.unit, 40) || 'units',
-        price: Math.max(0, toNumber(body.price)),
-        threshold: Math.max(0, toNumber(body.threshold, 10)),
-        supplier: cleanString(body.supplier, 150),
-        location: cleanString(body.location, 150),
-        notes: cleanString(body.notes, 1000),
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString()
-      };
-
-      await inventoryRepo.create(item);
-      res.status(201).json(item);
-    } catch (err) {
-      if (err.code === 11000) {
-        return res.status(409).json({
-          error: `SKU "${cleanString(req.body.sku, 80)}" already exists`,
-          details: ['sku must be unique']
-        });
-      }
-      next(err);
-    }
-  });
-
-  // PUT /inventory/:id
-  router.put('/:id', async (req, res, next) => {
-    try {
-      const body = req.body;
-      if (!isObject(body)) {
-        return res.status(400).json({ error: 'Invalid request body', details: ['Body must be a JSON object'] });
-      }
-
-      const patch = {};
-      const allowedFields = [
-        'name', 'sku', 'category', 'description',
-        'quantity', 'unit', 'price', 'threshold',
-        'supplier', 'location', 'notes'
-      ];
-      for (const field of allowedFields) {
-        if (body[field] !== undefined) patch[field] = body[field];
-      }
-
-      if (patch.name !== undefined) patch.name = cleanString(patch.name, 150);
-      if (patch.sku !== undefined) patch.sku = cleanString(patch.sku, 80);
-      if (patch.category !== undefined) {
-        patch.category = cleanString(patch.category, 80);
-        if (!config.VALID_CATEGORIES.includes(patch.category)) {
-          return res.status(400).json({
-            error: 'Invalid category',
-            details: [`category must be one of: ${config.VALID_CATEGORIES.join(', ')}`]
-          });
+      const ops = [], problems = [];
+      for (const line of movement.lines || []) {
+        const item = await inventoryRepo.findById(line.itemId);
+        if (!item) { problems.push(`${line.name} no longer exists`); continue; }
+        const delta = movement.type === 'in' ? -line.quantity : line.quantity;
+        const restorePrice = line.priceUpdated && Number(item.price) === Number(line.unitPrice);
+        ops.push({ id: item.id, delta, price: restorePrice ? line.priceBefore : undefined, priceBefore: item.price });
+        if (delta < 0 && (Number(item.quantity) || 0) < -delta) {
+          problems.push(`${item.name}: only ${Number(item.quantity) || 0} left, cannot remove ${-delta}`);
         }
       }
-      if (patch.description !== undefined) patch.description = cleanString(patch.description, 1000);
-      if (patch.quantity !== undefined) patch.quantity = Math.max(0, toNumber(patch.quantity));
-      if (patch.price !== undefined) patch.price = Math.max(0, toNumber(patch.price));
-      if (patch.threshold !== undefined) patch.threshold = Math.max(0, toNumber(patch.threshold, 10));
-      if (patch.unit !== undefined) patch.unit = cleanString(patch.unit, 40) || 'units';
-      if (patch.supplier !== undefined) patch.supplier = cleanString(patch.supplier, 150);
-      if (patch.location !== undefined) patch.location = cleanString(patch.location, 150);
-      if (patch.notes !== undefined) patch.notes = cleanString(patch.notes, 1000);
+      if (problems.length) return problem(409, 'Cannot undo this movement', problems);
 
-      patch.updatedAt = new Date().toISOString();
+      // Claim first so a double click can never undo twice
+      const claimed = await movementsRepo.claim(movement.id, { undone: true, undoneAt: nowIso() });
+      if (!claimed) return problem(409, 'This movement was already undone');
 
-      const updated = await inventoryRepo.update(req.params.id, patch);
-      if (!updated) return res.status(404).json({ error: 'Inventory item not found' });
-      res.json(updated);
-    } catch (err) {
-      if (err.code === 11000) {
-        return res.status(409).json({
-          error: 'SKU already exists',
-          details: ['sku must be unique']
-        });
+      const result = await applyOps(ops);
+      if (!result.ok) {
+        await movementsRepo.update(movement.id, { undone: false, undoneAt: null });
+        return problem(409, 'Stock changed while undoing. Nothing was changed — please retry.');
       }
-      next(err);
+      return reply({ success: true, movement: claimed, items: result.done.map(d => d.after) });
     }
-  });
-
-  // DELETE /inventory  — clear all. MUST be registered before '/:id'.
-  router.delete('/', async (req, res, next) => {
-    try {
-      await inventoryRepo.clear();
-      res.status(204).end();
-    } catch (err) { next(err); }
-  });
-
-  // DELETE /inventory/:id
-  router.delete('/:id', async (req, res, next) => {
-    try {
-      const deleted = await inventoryRepo.remove(req.params.id);
-      if (!deleted) return res.status(404).json({ error: 'Inventory item not found' });
-      res.json(deleted);
-    } catch (err) { next(err); }
-  });
-
-  return router;
+  };
 }
 
-function buildOrdersRouter({ ordersRepo, config, logger }) {
-  const router = express.Router();
+// ============================================================
+// 7. ORDERS SERVICE
+// ============================================================
+function parseOrder(body, config, partial) {
+  const errors = [];
+  const out = {};
 
-  // GET /orders — bare array
-  router.get('/', async (req, res, next) => {
-    try {
+  if (body.customer !== undefined || !partial) {
+    out.customer = cleanString(body.customer, 150);
+    if (!out.customer) errors.push('customer is required');
+  }
+  if (body.status !== undefined || !partial) {
+    out.status = cleanString(body.status, 50) || 'pending';
+    if (!config.VALID_ORDER_STATUSES.includes(out.status)) {
+      errors.push(`status must be one of: ${config.VALID_ORDER_STATUSES.join(', ')}`);
+    }
+  }
+  if (body.date !== undefined || !partial) {
+    out.date = cleanString(body.date, 10);
+    if (!out.date) errors.push('date is required');
+    else if (!isValidDateString(out.date)) errors.push('date must be YYYY-MM-DD');
+  }
+  if (body.items !== undefined || !partial) {
+    out.items = cleanString(body.items, 1000);
+    if (!out.items) errors.push('items is required');
+  }
+  if (body.total !== undefined || !partial) {
+    if (body.total === undefined || body.total === null || body.total === '') errors.push('total is required');
+    else {
+      out.total = toNumber(body.total, NaN);
+      if (!Number.isFinite(out.total) || out.total < 0) errors.push('total must be a number >= 0');
+    }
+  }
+  if (body.notes !== undefined || !partial) out.notes = cleanString(body.notes, 1000);
+  if (body.reference !== undefined || !partial) {
+    out.reference = cleanString(body.reference, 100);
+    if (!partial && !out.reference) out.reference = makeReference();   // blank on create → auto
+  }
+  return { value: out, errors };
+}
+
+function createOrdersService({ ordersRepo, config }) {
+  const dupRef = () => problem(409, 'An order with this reference already exists', ['reference must be unique']);
+  return {
+    async list(query) {
       let orders = await ordersRepo.readAll();
-      const status = cleanString(req.query.status, 50);
-      const search = cleanString(req.query.search, 100).toLowerCase();
-
+      const status = cleanString(query.status, 50);
+      const search = cleanString(query.search, 100).toLowerCase();
       if (status) orders = orders.filter(o => o.status === status);
       if (search) {
-        orders = orders.filter(o =>
-          String(o.id || '').toLowerCase().includes(search) ||
-          String(o.customer || '').toLowerCase().includes(search) ||
-          String(o.items || '').toLowerCase().includes(search) ||
-          String(o.reference || '').toLowerCase().includes(search)
-        );
+        orders = orders.filter(o => ['id', 'customer', 'items', 'reference']
+          .some(f => String(o[f] || '').toLowerCase().includes(search)));
       }
-      res.json(orders);
-    } catch (err) { next(err); }
-  });
-
-  router.get('/:id', async (req, res, next) => {
-    try {
-      const order = await ordersRepo.findById(req.params.id);
-      if (!order) return res.status(404).json({ error: 'Order not found' });
-      res.json(order);
-    } catch (err) { next(err); }
-  });
-
-  // POST /orders — accept the frontend's exact shape
-  router.post('/', async (req, res, next) => {
-    try {
-      const body = req.body;
-      if (!isObject(body)) {
-        return res.status(400).json({ error: 'Invalid request body', details: ['Body must be a JSON object'] });
-      }
-
-      const errors = [];
-
-      const customer = cleanString(body.customer, 150);
-      if (!customer) errors.push('customer is required');
-
-      const status = cleanString(body.status, 50) || 'pending';
+      return reply(orders);
+    },
+    async get(id) {
+      const order = await ordersRepo.findById(id);
+      return order ? reply(order) : problem(404, 'Order not found');
+    },
+    async create(body) {
+      if (!isObject(body)) return problem(400, 'Invalid request body', ['Body must be a JSON object']);
+      const { value, errors } = parseOrder(body, config, false);
+      if (errors.length) return problem(400, 'Validation failed', errors);
+      const order = { id: makeId(), ...value, createdAt: nowIso(), updatedAt: nowIso() };
+      try { await ordersRepo.create(order); }
+      catch (err) { if (err.code === 11000) return dupRef(); throw err; }
+      return reply(order, 201);
+    },
+    async update(id, body) {
+      if (!isObject(body)) return problem(400, 'Invalid request body', ['Body must be a JSON object']);
+      const { value, errors } = parseOrder(body, config, true);
+      if (errors.length) return problem(400, 'Validation failed', errors);
+      value.updatedAt = nowIso();
+      try {
+        const updated = await ordersRepo.update(id, value);
+        return updated ? reply(updated) : problem(404, 'Order not found');
+      } catch (err) { if (err.code === 11000) return dupRef(); throw err; }
+    },
+    async setStatus(id, body) {
+      const status = cleanString(body && body.status, 50);
       if (!config.VALID_ORDER_STATUSES.includes(status)) {
-        errors.push(`status must be one of: ${config.VALID_ORDER_STATUSES.join(', ')}`);
+        return problem(400, 'Invalid order status', [`status must be one of: ${config.VALID_ORDER_STATUSES.join(', ')}`]);
       }
+      const updated = await ordersRepo.update(id, { status, updatedAt: nowIso() });
+      return updated ? reply(updated) : problem(404, 'Order not found');
+    },
+    async remove(id) {
+      const deleted = await ordersRepo.remove(id);
+      return deleted ? reply(deleted) : problem(404, 'Order not found');
+    },
+    async clear() { await ordersRepo.clear(); return reply(undefined, 204); }
+  };
+}
 
-      const date = cleanString(body.date, 10);
-      if (!date) errors.push('date is required');
-      else if (!isValidDateString(date)) errors.push('date must be YYYY-MM-DD');
-
-      const items = cleanString(body.items, 1000);
-      if (!items) errors.push('items is required');
-
-      if (body.total === undefined || body.total === null || body.total === '') {
-        errors.push('total is required');
-      }
-      const total = toNumber(body.total, NaN);
-      if (!Number.isFinite(total) || total < 0) errors.push('total must be a number >= 0');
-
-      // reference is optional; auto-generate if blank
-      let reference = cleanString(body.reference, 100);
-      if (!reference) reference = makeReference();
-
-      if (errors.length) {
-        return res.status(400).json({ error: 'Validation failed', details: errors });
-      }
-
-      const order = {
-        id: makeId(),
-        customer,
-        status,
-        date,
-        items,
-        total,
-        reference,
-        notes: cleanString(body.notes, 1000),
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString()
-      };
-
-      await ordersRepo.create(order);
-      res.status(201).json(order);
-    } catch (err) {
-      if (err.code === 11000) {
-        return res.status(409).json({
-          error: 'An order with this reference already exists',
-          details: ['reference must be unique']
-        });
-      }
-      next(err);
-    }
-  });
-
-  // PUT /orders/:id — allow all frontend-editable fields
-  router.put('/:id', async (req, res, next) => {
+// ============================================================
+// 8. ROUTERS (thin: HTTP in, service call, HTTP out)
+// ============================================================
+function buildRouters(express, inventory, orders) {
+  const handle = fn => async (req, res, next) => {
     try {
-      const body = req.body;
-      if (!isObject(body)) {
-        return res.status(400).json({ error: 'Invalid request body', details: ['Body must be a JSON object'] });
-      }
-
-      const patch = {};
-
-      if (body.customer !== undefined) {
-        const customer = cleanString(body.customer, 150);
-        if (!customer) {
-          return res.status(400).json({ error: 'Validation failed', details: ['customer cannot be empty'] });
-        }
-        patch.customer = customer;
-      }
-
-      if (body.status !== undefined) {
-        const status = cleanString(body.status, 50);
-        if (!config.VALID_ORDER_STATUSES.includes(status)) {
-          return res.status(400).json({
-            error: 'Invalid order status',
-            details: [`status must be one of: ${config.VALID_ORDER_STATUSES.join(', ')}`]
-          });
-        }
-        patch.status = status;
-      }
-
-      if (body.date !== undefined) {
-        const date = cleanString(body.date, 10);
-        if (!isValidDateString(date)) {
-          return res.status(400).json({ error: 'Invalid date', details: ['date must be YYYY-MM-DD'] });
-        }
-        patch.date = date;
-      }
-
-      if (body.items !== undefined) {
-        const items = cleanString(body.items, 1000);
-        if (!items) {
-          return res.status(400).json({ error: 'Validation failed', details: ['items cannot be empty'] });
-        }
-        patch.items = items;
-      }
-
-      if (body.total !== undefined) {
-        const total = toNumber(body.total, NaN);
-        if (!Number.isFinite(total) || total < 0) {
-          return res.status(400).json({ error: 'Invalid total', details: ['total must be a number >= 0'] });
-        }
-        patch.total = total;
-      }
-
-      if (body.reference !== undefined) {
-        patch.reference = cleanString(body.reference, 100);
-      }
-
-      if (body.notes !== undefined) {
-        patch.notes = cleanString(body.notes, 1000);
-      }
-
-      patch.updatedAt = new Date().toISOString();
-
-      const updated = await ordersRepo.update(req.params.id, patch);
-      if (!updated) return res.status(404).json({ error: 'Order not found' });
-      res.json(updated);
-    } catch (err) {
-      if (err.code === 11000) {
-        return res.status(409).json({
-          error: 'An order with this reference already exists',
-          details: ['reference must be unique']
-        });
-      }
-      next(err);
-    }
-  });
-
-  // DELETE /orders — clear all. MUST be registered before '/:id'.
-  router.delete('/', async (req, res, next) => {
-    try {
-      await ordersRepo.clear();
-      res.status(204).end();
+      const r = await fn(req);
+      res.status(r.status);
+      if (r.body === undefined) res.end(); else res.json(r.body);
     } catch (err) { next(err); }
-  });
+  };
 
-  router.delete('/:id', async (req, res, next) => {
-    try {
-      const deleted = await ordersRepo.remove(req.params.id);
-      if (!deleted) return res.status(404).json({ error: 'Order not found' });
-      res.json(deleted);
-    } catch (err) { next(err); }
-  });
+  // Order matters: fixed paths must come before '/:id'
+  const inv = express.Router();
+  inv.get('/movements', handle(r => inventory.history(r.query)));
+  inv.post('/movements/:id/undo', handle(r => inventory.undo(r.params.id)));
+  inv.post('/bulk-movement', handle(r => inventory.bulkMovement(r.body)));
+  inv.get('/', handle(r => inventory.list(r.query)));
+  inv.post('/', handle(r => inventory.create(r.body)));
+  inv.delete('/', handle(() => inventory.clear()));
+  inv.get('/:id', handle(r => inventory.get(r.params.id)));
+  inv.put('/:id', handle(r => inventory.update(r.params.id, r.body)));
+  inv.delete('/:id', handle(r => inventory.remove(r.params.id)));
 
-  router.patch('/:id/status', async (req, res, next) => {
-    try {
-      const status = cleanString(req.body && req.body.status, 50);
-      if (!config.VALID_ORDER_STATUSES.includes(status)) {
-        return res.status(400).json({
-          error: 'Invalid order status',
-          details: [`status must be one of: ${config.VALID_ORDER_STATUSES.join(', ')}`]
-        });
-      }
-      const updated = await ordersRepo.update(req.params.id, {
-        status,
-        updatedAt: new Date().toISOString()
-      });
-      if (!updated) return res.status(404).json({ error: 'Order not found' });
-      res.json(updated);
-    } catch (err) { next(err); }
-  });
+  const ord = express.Router();
+  ord.get('/', handle(r => orders.list(r.query)));
+  ord.post('/', handle(r => orders.create(r.body)));
+  ord.delete('/', handle(() => orders.clear()));
+  ord.get('/:id', handle(r => orders.get(r.params.id)));
+  ord.put('/:id', handle(r => orders.update(r.params.id, r.body)));
+  ord.patch('/:id/status', handle(r => orders.setStatus(r.params.id, r.body)));
+  ord.delete('/:id', handle(r => orders.remove(r.params.id)));
 
-  return router;
+  return { inv, ord };
 }
 
 // ============================================================
 // 9. APPLICATION FACTORY
 // ============================================================
-function createApp(config = CONFIG) {
-  const logger = createLogger(config.IS_PROD);
-  const metrics = createMetrics();
-  const mongo = createMongoClient(config, logger);
+// deps.repos lets tests inject in-memory repositories (no MongoDB needed)
+function createApp(config, deps = {}) {
+  const express = require('express');
+  const cors = require('cors');
+  const helmet = require('helmet');
+  const rateLimit = require('express-rate-limit');
+  let compression = null;
+  try { compression = require('compression'); } catch { /* optional */ }
 
-  const inventoryRepo = createMongoRepository(
-    config.INVENTORY_COLLECTION, mongo, config, logger, 'inventory'
-  );
-  const ordersRepo = createMongoRepository(
-    config.ORDERS_COLLECTION, mongo, config, logger, 'orders'
-  );
-  const movementsRepo = createMongoRepository(
-    config.MOVEMENTS_COLLECTION, mongo, config, logger, 'movements'
-  );
+  const logger = deps.logger || createLogger(config.IS_PROD);
+  const metrics = createMetrics();
+
+  let mongo = null;
+  let repos = deps.repos;
+  if (!repos) {
+    mongo = createMongoClient(config, logger);
+    repos = {
+      inventory: createMongoRepository(config.INVENTORY_COLLECTION, mongo, config, logger, 'inventory'),
+      orders: createMongoRepository(config.ORDERS_COLLECTION, mongo, config, logger, 'orders'),
+      movements: createMongoRepository(config.MOVEMENTS_COLLECTION, mongo, config, logger, 'movements')
+    };
+  }
+
+  const inventory = createInventoryService({
+    inventoryRepo: repos.inventory, movementsRepo: repos.movements, config, logger
+  });
+  const orders = createOrdersService({ ordersRepo: repos.orders, config });
+  const { inv, ord } = buildRouters(express, inventory, orders);
 
   const app = express();
-
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
 
-  app.use(helmet({
-    crossOriginResourcePolicy: { policy: 'cross-origin' }
-  }));
-
+  app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
   app.use(cors({
     origin: config.CORS_ORIGINS.includes('*') ? '*' : config.CORS_ORIGINS,
     credentials: !config.CORS_ORIGINS.includes('*')
   }));
-
   if (compression) app.use(compression());
-
   app.use(express.json({ limit: config.BODY_LIMIT }));
   app.use(express.urlencoded({ extended: true, limit: config.BODY_LIMIT }));
 
-  // Request metrics (route pattern only, so ids never create new keys)
+  // Metrics (route pattern only, so ids never create new keys)
   app.use((req, res, next) => {
     const started = Date.now();
     res.on('finish', () => {
@@ -1056,54 +771,40 @@ function createApp(config = CONFIG) {
       const pattern = req.route ? (req.baseUrl || '') + req.route.path : 'unmatched';
       metrics.increment(`${req.method} ${pattern}`);
       metrics.observe('request_duration_ms', duration);
-      logger.debug('Request completed', {
-        method: req.method, path: req.path,
-        status: res.statusCode, duration
-      });
+      logger.debug('Request completed', { method: req.method, path: req.path, status: res.statusCode, duration });
     });
     next();
   });
 
-  // Rate limit — covers /api and the bare paths the frontends actually call
-  const limiter = rateLimit({
+  // Rate limit: covers /api and the bare paths the frontends actually call
+  const maxRequests = config.IS_PROD ? config.RATE_LIMIT_MAX_PROD : config.RATE_LIMIT_MAX_DEV;
+  app.use(['/api', '/inventory', '/orders'], rateLimit({
     windowMs: config.RATE_LIMIT_WINDOW_MS,
-    max: config.IS_PROD ? config.RATE_LIMIT_MAX_PROD : config.RATE_LIMIT_MAX_DEV,
+    limit: maxRequests,   // express-rate-limit v7+
+    max: maxRequests,     // express-rate-limit v6 and older
     standardHeaders: true,
     legacyHeaders: false,
     message: { error: 'Too many requests. Please try again later.' }
-  });
-  app.use(['/api', '/inventory', '/orders'], limiter);
+  }));
 
-  // Health check
   app.get('/health', async (req, res) => {
     try {
-      const db = await mongo.db();
-      await db.command({ ping: 1 });
-      res.json({
-        success: true,
-        status: 'healthy',
-        database: 'connected',
-        timestamp: new Date().toISOString()
-      });
+      await repos.inventory.ping();
+      res.json({ success: true, status: 'healthy', database: 'connected', timestamp: nowIso() });
     } catch (err) {
       logger.error('Health check failed', { error: err.message });
-      res.status(503).json({
-        success: false,
-        status: 'unhealthy',
-        database: 'disconnected'
-      });
+      res.status(503).json({ success: false, status: 'unhealthy', database: 'disconnected' });
     }
   });
 
-  // API root
   app.get('/api', (req, res) => {
     res.json({
       success: true,
       message: 'Maricopa Inventory and Orders API',
-      version: '1.1.0',
+      version: '1.2.0',
       endpoints: {
         health: '/health',
-        inventory: '/inventory',
+        inventory: '/inventory  (?search= ?category= ?kind=raw|fin)',
         orders: '/orders',
         bulkMovement: 'POST /inventory/bulk-movement',
         movements: 'GET /inventory/movements',
@@ -1112,23 +813,14 @@ function createApp(config = CONFIG) {
       }
     });
   });
+  app.get('/api/metrics', (req, res) => res.json({ success: true, metrics: metrics.snapshot() }));
 
-  app.get('/api/metrics', (req, res) => {
-    res.json({ success: true, metrics: metrics.snapshot() });
-  });
+  // Mounted twice: /api/* and the bare paths the frontends call
+  app.use('/api/inventory', inv);
+  app.use('/api/orders', ord);
+  app.use('/inventory', inv);
+  app.use('/orders', ord);
 
-  // Build routers once, mount twice
-  const inventoryRouter = buildInventoryRouter({ inventoryRepo, movementsRepo, config, logger });
-  const ordersRouter = buildOrdersRouter({ ordersRepo, config, logger });
-
-  app.use('/api/inventory', inventoryRouter);
-  app.use('/api/orders', ordersRouter);
-
-  // Bare paths — what the frontends actually call
-  app.use('/inventory', inventoryRouter);
-  app.use('/orders', ordersRouter);
-
-  // Static files
   app.use(express.static(config.PUBLIC_DIR));
   app.get('/', (req, res) => {
     res.sendFile(path.join(config.PUBLIC_DIR, 'index.html'), err => {
@@ -1136,7 +828,6 @@ function createApp(config = CONFIG) {
     });
   });
 
-  // 404
   app.use((req, res) => {
     res.status(404).json({
       error: 'Route not found',
@@ -1146,86 +837,75 @@ function createApp(config = CONFIG) {
 
   // Global error handler
   app.use((err, req, res, next) => {
-    logger.error('Unhandled application error', {
-      error: err.message,
-      path: req.originalUrl,
-      method: req.method
-    });
     if (res.headersSent) return next(err);
+    if (err.type === 'entity.parse.failed') {
+      return res.status(400).json({ error: 'Invalid JSON', details: ['Request body is not valid JSON'] });
+    }
     const status = err.status || err.statusCode || 500;
+    if (status >= 500) {
+      logger.error('Unhandled application error', { error: err.message, path: req.originalUrl, method: req.method });
+    }
+    const hide = config.IS_PROD && status >= 500;
     res.status(status).json({
-      error: config.IS_PROD && status >= 500 ? 'An unexpected server error occurred' : err.message,
-      details: config.IS_PROD && status >= 500 ? [] : [err.message]
+      error: hide ? 'An unexpected server error occurred' : err.message,
+      details: hide ? [] : [err.message]
     });
   });
 
   async function initialiseDatabase() {
-    await inventoryRepo.ensure();
-    await ordersRepo.ensure();
-    await movementsRepo.ensure();
+    await repos.inventory.ensure();
+    await repos.orders.ensure();
+    await repos.movements.ensure();
     logger.info('Database initialisation completed');
   }
 
-  return { app, mongo, logger, metrics, initialiseDatabase };
+  return { app, mongo, logger, metrics, initialiseDatabase, services: { inventory, orders } };
 }
 
 // ============================================================
 // 10. SERVER STARTUP + GRACEFUL SHUTDOWN
 // ============================================================
 async function startServer() {
-  const { app, mongo, logger, initialiseDatabase } = createApp(CONFIG);
+  const config = loadConfig();
+  const { app, mongo, logger, initialiseDatabase } = createApp(config);
 
   try {
     await initialiseDatabase();
 
-    const server = app.listen(CONFIG.PORT, CONFIG.HOST, () => {
-      logger.info('Maricopa API server started', {
-        host: CONFIG.HOST,
-        port: CONFIG.PORT,
-        environment: CONFIG.NODE_ENV
-      });
+    const server = app.listen(config.PORT, config.HOST, () => {
+      logger.info('Maricopa API server started', { host: config.HOST, port: config.PORT, environment: config.NODE_ENV });
     });
 
     let shuttingDown = false;
-
     async function shutdown(signal) {
       if (shuttingDown) return;
       shuttingDown = true;
       logger.info(`Received ${signal}. Shutting down gracefully...`);
 
-      const timeout = setTimeout(() => {
+      const timer = setTimeout(() => {
         logger.error('Shutdown timeout reached. Forcing exit.');
         process.exit(1);
-      }, CONFIG.SHUTDOWN_TIMEOUT_MS);
-      timeout.unref();
+      }, config.SHUTDOWN_TIMEOUT_MS);
+      timer.unref();
 
       server.close(async err => {
         if (err) logger.error('HTTP server shutdown error', { error: err.message });
-        try {
-          await mongo.close();
-          logger.info('MongoDB connection closed');
-        } catch (closeErr) {
-          logger.error('MongoDB shutdown error', { error: closeErr.message });
-        }
-        clearTimeout(timeout);
+        try { await mongo.close(); logger.info('MongoDB connection closed'); }
+        catch (closeErr) { logger.error('MongoDB shutdown error', { error: closeErr.message }); }
+        clearTimeout(timer);
         process.exit(err ? 1 : 0);
       });
     }
 
     process.on('SIGTERM', () => shutdown('SIGTERM'));
     process.on('SIGINT', () => shutdown('SIGINT'));
-
     process.on('unhandledRejection', reason => {
-      logger.error('Unhandled promise rejection', {
-        error: reason instanceof Error ? reason.message : String(reason)
-      });
+      logger.error('Unhandled promise rejection', { error: reason instanceof Error ? reason.message : String(reason) });
     });
-
     process.on('uncaughtException', err => {
       logger.error('Uncaught exception', { error: err.message, stack: err.stack });
       shutdown('uncaughtException');
     });
-
     return server;
   } catch (err) {
     logger.error('Server startup failed', { error: err.message, stack: err.stack });
@@ -1234,21 +914,11 @@ async function startServer() {
   }
 }
 
-// ============================================================
-// 11. START
-// ============================================================
-if (require.main === module) {
-  startServer();
-}
+if (require.main === module) startServer();
 
 module.exports = {
-  createApp,
-  loadConfig,
-  createMongoRepository,
-  createMemoryRepository,
-  buildInventoryRouter,
-  buildOrdersRouter,
-  escapeRegex,
-  makeId,
-  makeReference
+  loadConfig, createApp, startServer,
+  createMongoRepository, createMemoryRepository,
+  createInventoryService, createOrdersService,
+  escapeRegex, makeId, makeReference
 };
