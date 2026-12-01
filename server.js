@@ -23,10 +23,11 @@ function loadConfig(env = process.env) {
     BODY_LIMIT: env.BODY_LIMIT || '1mb',
     SHUTDOWN_TIMEOUT_MS: Number(env.SHUTDOWN_TIMEOUT_MS) || 5000,
     RATE_LIMIT_WINDOW_MS: Number(env.RATE_LIMIT_WINDOW_MS) || 60 * 1000,
-    RATE_LIMIT_MAX_PROD: Number(env.RATE_LIMIT_MAX_PROD) || 240,
+    RATE_LIMIT_MAX_PROD: Number(env.RATE_LIMIT_MAX_PROD) || 300,
     RATE_LIMIT_MAX_DEV: Number(env.RATE_LIMIT_MAX_DEV) || 1000,
     MAX_BULK_LINES: Number(env.MAX_BULK_LINES) || 200,
 
+    // Must match CATS in inventory.html
     VALID_CATEGORIES: Object.freeze([
       'Ready-mix', 'Precast', 'Cement', 'Chemicals', 'Aggregates', 'Steel', 'Other'
     ]),
@@ -139,16 +140,20 @@ function escapeRegex(str) {
   return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-// Driver v5 returns { value }, v6+ returns the document itself
+// Driver v5 returns { value, lastErrorObject, ok }, v6+ returns the document itself
 function unwrap(result) {
-  if (result && Object.prototype.hasOwnProperty.call(result, 'value')) return result.value || null;
+  if (result && typeof result === 'object' && ('lastErrorObject' in result || ('ok' in result && 'value' in result))) {
+    return result.value || null;
+  }
   return result || null;
 }
+
+const round6 = n => Math.round(n * 1e6) / 1e6;
 
 function createMongoRepository(collectionName, mongo, config, logger, label) {
   const coll = async () => (await mongo.db()).collection(collectionName);
 
-  // Index problems should be loud but must never stop the API from starting
+  // Index problems are loud but never stop the API from starting
   async function safeIndex(c, spec, options, critical) {
     try {
       await c.createIndex(spec, options);
@@ -167,6 +172,10 @@ function createMongoRepository(collectionName, mongo, config, logger, label) {
         await safeIndex(c, { sku: 1 }, { unique: true });
         await safeIndex(c, { name: 1 }, {});
         await safeIndex(c, { category: 1 }, {});
+        await safeIndex(c, { kind: 1 }, {});
+      }
+      if (label === 'movements') {
+        await safeIndex(c, { 'lines.itemId': 1 }, {});
       }
       if (label === 'orders') {
         await safeIndex(c, { reference: 1 }, {
@@ -183,6 +192,12 @@ function createMongoRepository(collectionName, mongo, config, logger, label) {
 
     async readAll(limit = 0) {
       let cursor = (await coll()).find({}, { projection: { _id: 0 } }).sort({ createdAt: -1 });
+      if (limit > 0) cursor = cursor.limit(limit);
+      return cursor.toArray();
+    },
+
+    async readByItem(itemId, limit = 0) {
+      let cursor = (await coll()).find({ 'lines.itemId': itemId }, { projection: { _id: 0 } }).sort({ createdAt: -1 });
       if (limit > 0) cursor = cursor.limit(limit);
       return cursor.toArray();
     },
@@ -210,13 +225,21 @@ function createMongoRepository(collectionName, mongo, config, logger, label) {
     },
 
     // Atomic stock change. With minQty > 0 the change only happens when
-    // quantity >= minQty, so stock can never go negative.
+    // quantity >= minQty, so stock can never go negative. The result is
+    // rounded to 6 decimals so repeated m³/kg moves never drift (0.1 + 0.2).
     async adjust(id, delta, set = {}, minQty = 0) {
       const filter = { id };
       if (minQty > 0) filter.quantity = { $gte: minQty };
+      const literals = {};
+      for (const [k, v] of Object.entries(set)) literals[k] = { $literal: v };
+      const pipeline = [{
+        $set: {
+          ...literals,
+          quantity: { $round: [{ $add: [{ $ifNull: ['$quantity', 0] }, delta] }, 6] }
+        }
+      }];
       return unwrap(await (await coll()).findOneAndUpdate(
-        filter, { $inc: { quantity: delta }, $set: set },
-        { returnDocument: 'after', projection: { _id: 0 } }
+        filter, pipeline, { returnDocument: 'after', projection: { _id: 0 } }
       ));
     },
 
@@ -241,10 +264,15 @@ function createMongoRepository(collectionName, mongo, config, logger, label) {
 // In-memory twin of the repository: used for tests and local demos
 function createMemoryRepository(label, logger) {
   const items = new Map();
+  const newest = () => [...items.values()].sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0));
   return {
     async ensure() { logger.info(`Memory ${label} repository ready`); },
     async readAll(limit = 0) {
-      const all = [...items.values()].sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0));
+      const all = newest();
+      return limit > 0 ? all.slice(0, limit) : all;
+    },
+    async readByItem(itemId, limit = 0) {
+      const all = newest().filter(m => (m.lines || []).some(l => l.itemId === itemId));
       return limit > 0 ? all.slice(0, limit) : all;
     },
     async findById(id) { return items.get(id) || null; },
@@ -269,7 +297,7 @@ function createMemoryRepository(label, logger) {
       if (!cur) return null;
       const qty = Number(cur.quantity) || 0;
       if (minQty > 0 && qty < minQty) return null;
-      const next = { ...cur, ...set, quantity: qty + delta };
+      const next = { ...cur, ...set, quantity: round6(qty + delta) };
       items.set(id, next);
       return next;
     },
@@ -303,11 +331,11 @@ function cleanString(value, maxLength = 200) {
 }
 
 function toNumber(value, fallback = 0) {
+  if (value === null || value === '' || typeof value === 'boolean') return fallback;
   const n = Number(value);
   return Number.isFinite(n) ? n : fallback;
 }
 
-const round6 = n => Math.round(n * 1e6) / 1e6;
 const isValidDateString = s => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s);
 const makeId = () => crypto.randomUUID();
 const nowIso = () => new Date().toISOString();
@@ -342,9 +370,9 @@ function parseItem(body, config, partial) {
     const raw = body[field];
     if (raw === undefined) continue;
     if (raw === null || raw === '') { out[field] = fallback; continue; }
-    const n = Number(raw);
+    const n = typeof raw === 'boolean' ? NaN : Number(raw);
     if (!Number.isFinite(n)) { errors.push(`${field} must be a number`); continue; }
-    out[field] = Math.max(0, n);
+    out[field] = round6(Math.max(0, n));
   }
   if (body.category !== undefined) out.category = cleanString(body.category, 80);
   if (body.kind !== undefined) out.kind = cleanString(body.kind, 10).toLowerCase();
@@ -409,6 +437,34 @@ function createInventoryService({ inventoryRepo, movementsRepo, config, logger }
     }
   }
 
+  // Best-effort audit entry for quantity changes made through "Edit item",
+  // stock-take, adjustments and production (the page saves those as PUTs).
+  async function logQuantityEdit(before, after) {
+    try {
+      const b = Number(before.quantity) || 0;
+      const a = Number(after.quantity) || 0;
+      const diff = round6(a - b);
+      if (diff === 0) return;
+      await movementsRepo.create({
+        id: makeId(),
+        type: diff > 0 ? 'in' : 'out',
+        reference: '',
+        note: 'Quantity changed by edit, stock-take or production',
+        source: 'edit',
+        lines: [{
+          itemId: after.id, sku: after.sku, name: after.name, unit: after.unit || 'units',
+          quantity: Math.abs(diff), unitPrice: null,
+          priceBefore: after.price, priceUpdated: false,
+          before: round6(b), after: round6(a)
+        }],
+        undone: false,
+        createdAt: nowIso()
+      });
+    } catch (err) {
+      logger.warn('Could not record quantity edit', { id: after && after.id, error: err.message });
+    }
+  }
+
   return {
     async list(query) {
       let items = await inventoryRepo.readAll();
@@ -421,7 +477,7 @@ function createInventoryService({ inventoryRepo, movementsRepo, config, logger }
       }
       if (category) items = items.filter(i => i.category === category);
       if (kind) items = items.filter(i => (i.kind || 'raw') === kind);
-      return reply(items);   // the frontends expect a bare array
+      return reply(items);   // the page expects a bare array
     },
 
     async get(id) {
@@ -449,17 +505,22 @@ function createInventoryService({ inventoryRepo, movementsRepo, config, logger }
       if (!isObject(body)) return problem(400, 'Invalid request body', ['Body must be a JSON object']);
       const { value, errors } = parseItem(body, config, true);
       if (errors.length) return problem(400, 'Validation failed', errors);
+
+      const existing = await inventoryRepo.findById(id);
+      if (!existing) return problem(404, 'Inventory item not found');
       if (value.sku && await skuTaken(value.sku, id)) {
         return problem(409, `SKU "${value.sku}" already exists`, ['sku must be unique']);
       }
       value.updatedAt = nowIso();
-      try {
-        const updated = await inventoryRepo.update(id, value);
-        return updated ? reply(updated) : problem(404, 'Inventory item not found');
-      } catch (err) {
-        if (err.code === 11000) return problem(409, 'SKU already exists', ['sku must be unique']);
+      let updated;
+      try { updated = await inventoryRepo.update(id, value); }
+      catch (err) {
+        if (err.code === 11000) return problem(409, `SKU "${value.sku}" already exists`, ['sku must be unique']);
         throw err;
       }
+      if (!updated) return problem(404, 'Inventory item not found');
+      if ('quantity' in value) await logQuantityEdit(existing, updated);
+      return reply(updated);
     },
 
     async remove(id) {
@@ -467,11 +528,18 @@ function createInventoryService({ inventoryRepo, movementsRepo, config, logger }
       return deleted ? reply(deleted) : problem(404, 'Inventory item not found');
     },
 
-    async clear() { await inventoryRepo.clear(); return reply(undefined, 204); },
+    // Clearing stock also clears its movement log, so Undo can never point at deleted items
+    async clear() {
+      await inventoryRepo.clear();
+      try { await movementsRepo.clear(); }
+      catch (err) { logger.warn('Could not clear movements', { error: err.message }); }
+      return reply(undefined, 204);
+    },
 
     async history(query) {
       const limit = Math.min(200, Math.max(1, toNumber(query.limit, 50)));
-      return reply(await movementsRepo.readAll(limit));
+      const itemId = cleanString(query.itemId, 100);
+      return reply(itemId ? await movementsRepo.readByItem(itemId, limit) : await movementsRepo.readAll(limit));
     },
 
     // Body: { type:'in'|'out', reference?, note?, source?,
@@ -536,7 +604,7 @@ function createInventoryService({ inventoryRepo, movementsRepo, config, logger }
       if (insufficient.length) return problem(409, 'Insufficient stock', insufficient);
 
       const result = await applyOps(ops);
-      if (!result.ok) return problem(409, 'Stock changed while saving. Nothing was updated — please retry.');
+      if (!result.ok) return problem(409, 'Stock changed while saving. Nothing was updated. Please retry.');
 
       lines.forEach((line, i) => {
         line.after = round6(Number(result.done[i].after.quantity) || 0);
@@ -581,7 +649,7 @@ function createInventoryService({ inventoryRepo, movementsRepo, config, logger }
       const result = await applyOps(ops);
       if (!result.ok) {
         await movementsRepo.update(movement.id, { undone: false, undoneAt: null });
-        return problem(409, 'Stock changed while undoing. Nothing was changed — please retry.');
+        return problem(409, 'Stock changed while undoing. Nothing was changed. Please retry.');
       }
       return reply({ success: true, movement: claimed, items: result.done.map(d => d.after) });
     }
@@ -589,7 +657,7 @@ function createInventoryService({ inventoryRepo, movementsRepo, config, logger }
 }
 
 // ============================================================
-// 7. ORDERS SERVICE
+// 7. ORDERS SERVICE (unchanged behaviour)
 // ============================================================
 function parseOrder(body, config, partial) {
   const errors = [];
@@ -624,7 +692,7 @@ function parseOrder(body, config, partial) {
   if (body.notes !== undefined || !partial) out.notes = cleanString(body.notes, 1000);
   if (body.reference !== undefined || !partial) {
     out.reference = cleanString(body.reference, 100);
-    if (!partial && !out.reference) out.reference = makeReference();   // blank on create → auto
+    if (!partial && !out.reference) out.reference = makeReference();   // blank on create -> auto
   }
   return { value: out, errors };
 }
@@ -744,6 +812,9 @@ function createApp(config, deps = {}) {
     };
   }
 
+  // Injected repositories need no connection, so they are ready immediately
+  const state = { ready: !!deps.repos };
+
   const inventory = createInventoryService({
     inventoryRepo: repos.inventory, movementsRepo: repos.movements, config, logger
   });
@@ -757,6 +828,9 @@ function createApp(config, deps = {}) {
   app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
   app.use(cors({
     origin: config.CORS_ORIGINS.includes('*') ? '*' : config.CORS_ORIGINS,
+    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Accept', 'Authorization'],
+    maxAge: 86400,
     credentials: !config.CORS_ORIGINS.includes('*')
   }));
   if (compression) app.use(compression());
@@ -776,7 +850,7 @@ function createApp(config, deps = {}) {
     next();
   });
 
-  // Rate limit: covers /api and the bare paths the frontends actually call
+  // Rate limit: covers /api and the bare paths the page actually calls
   const maxRequests = config.IS_PROD ? config.RATE_LIMIT_MAX_PROD : config.RATE_LIMIT_MAX_DEV;
   app.use(['/api', '/inventory', '/orders'], rateLimit({
     windowMs: config.RATE_LIMIT_WINDOW_MS,
@@ -784,11 +858,13 @@ function createApp(config, deps = {}) {
     max: maxRequests,     // express-rate-limit v6 and older
     standardHeaders: true,
     legacyHeaders: false,
+    skip: req => req.method === 'OPTIONS',
     message: { error: 'Too many requests. Please try again later.' }
   }));
 
   app.get('/health', async (req, res) => {
     try {
+      if (!state.ready) throw new Error('Database is still starting');
       await repos.inventory.ping();
       res.json({ success: true, status: 'healthy', database: 'connected', timestamp: nowIso() });
     } catch (err) {
@@ -801,13 +877,13 @@ function createApp(config, deps = {}) {
     res.json({
       success: true,
       message: 'Maricopa Inventory and Orders API',
-      version: '1.2.0',
+      version: '1.3.0',
       endpoints: {
         health: '/health',
         inventory: '/inventory  (?search= ?category= ?kind=raw|fin)',
         orders: '/orders',
         bulkMovement: 'POST /inventory/bulk-movement',
-        movements: 'GET /inventory/movements',
+        movements: 'GET /inventory/movements  (?limit= ?itemId=)',
         undoMovement: 'POST /inventory/movements/:id/undo',
         metrics: '/api/metrics'
       }
@@ -815,7 +891,15 @@ function createApp(config, deps = {}) {
   });
   app.get('/api/metrics', (req, res) => res.json({ success: true, metrics: metrics.snapshot() }));
 
-  // Mounted twice: /api/* and the bare paths the frontends call
+  // While MongoDB is still connecting (Render cold start) answer clearly instead of crashing
+  const requireDb = (req, res, next) => {
+    if (state.ready) return next();
+    res.set('Retry-After', '5');
+    res.status(503).json({ error: 'Server is starting up. Try again in a few seconds.', details: ['database not ready'] });
+  };
+
+  // Mounted twice: /api/* and the bare paths the page calls
+  app.use(['/api/inventory', '/api/orders', '/inventory', '/orders'], requireDb);
   app.use('/api/inventory', inv);
   app.use('/api/orders', ord);
   app.use('/inventory', inv);
@@ -841,6 +925,9 @@ function createApp(config, deps = {}) {
     if (err.type === 'entity.parse.failed') {
       return res.status(400).json({ error: 'Invalid JSON', details: ['Request body is not valid JSON'] });
     }
+    if (err.type === 'entity.too.large') {
+      return res.status(413).json({ error: 'Request body too large', details: [`Limit is ${config.BODY_LIMIT}`] });
+    }
     const status = err.status || err.statusCode || 500;
     if (status >= 500) {
       logger.error('Unhandled application error', { error: err.message, path: req.originalUrl, method: req.method });
@@ -856,62 +943,72 @@ function createApp(config, deps = {}) {
     await repos.inventory.ensure();
     await repos.orders.ensure();
     await repos.movements.ensure();
+    state.ready = true;
     logger.info('Database initialisation completed');
   }
 
-  return { app, mongo, logger, metrics, initialiseDatabase, services: { inventory, orders } };
+  return { app, mongo, logger, metrics, state, initialiseDatabase, services: { inventory, orders } };
 }
 
 // ============================================================
 // 10. SERVER STARTUP + GRACEFUL SHUTDOWN
 // ============================================================
 async function startServer() {
-  const config = loadConfig();
-  const { app, mongo, logger, initialiseDatabase } = createApp(config);
+  let config;
+  try { config = loadConfig(); }
+  catch (err) { console.error('Configuration error: ' + err.message); process.exit(1); }
 
-  try {
-    await initialiseDatabase();
+  const { app, mongo, logger, state, initialiseDatabase } = createApp(config);
 
-    const server = app.listen(config.PORT, config.HOST, () => {
-      logger.info('Maricopa API server started', { host: config.HOST, port: config.PORT, environment: config.NODE_ENV });
-    });
+  // Listen first so the host (Render) sees the port open right away;
+  // the database connects in the background and retries until it works.
+  const server = app.listen(config.PORT, config.HOST, () => {
+    logger.info('Maricopa API server started', { host: config.HOST, port: config.PORT, environment: config.NODE_ENV });
+  });
 
-    let shuttingDown = false;
-    async function shutdown(signal) {
-      if (shuttingDown) return;
-      shuttingDown = true;
-      logger.info(`Received ${signal}. Shutting down gracefully...`);
+  let shuttingDown = false;
 
-      const timer = setTimeout(() => {
-        logger.error('Shutdown timeout reached. Forcing exit.');
-        process.exit(1);
-      }, config.SHUTDOWN_TIMEOUT_MS);
-      timer.unref();
-
-      server.close(async err => {
-        if (err) logger.error('HTTP server shutdown error', { error: err.message });
-        try { await mongo.close(); logger.info('MongoDB connection closed'); }
-        catch (closeErr) { logger.error('MongoDB shutdown error', { error: closeErr.message }); }
-        clearTimeout(timer);
-        process.exit(err ? 1 : 0);
-      });
+  (async function connectDatabase() {
+    for (let attempt = 1; !shuttingDown && !state.ready; attempt++) {
+      try { await initialiseDatabase(); }
+      catch (err) {
+        const wait = Math.min(30000, 2000 * attempt);
+        logger.error('Database initialisation failed, retrying', { attempt, retryInMs: wait, error: err.message });
+        await new Promise(r => setTimeout(r, wait));
+      }
     }
+  })();
 
-    process.on('SIGTERM', () => shutdown('SIGTERM'));
-    process.on('SIGINT', () => shutdown('SIGINT'));
-    process.on('unhandledRejection', reason => {
-      logger.error('Unhandled promise rejection', { error: reason instanceof Error ? reason.message : String(reason) });
+  async function shutdown(signal) {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    logger.info(`Received ${signal}. Shutting down gracefully...`);
+
+    const timer = setTimeout(() => {
+      logger.error('Shutdown timeout reached. Forcing exit.');
+      process.exit(1);
+    }, config.SHUTDOWN_TIMEOUT_MS);
+    timer.unref();
+
+    server.close(async err => {
+      if (err) logger.error('HTTP server shutdown error', { error: err.message });
+      try { await mongo.close(); logger.info('MongoDB connection closed'); }
+      catch (closeErr) { logger.error('MongoDB shutdown error', { error: closeErr.message }); }
+      clearTimeout(timer);
+      process.exit(err ? 1 : 0);
     });
-    process.on('uncaughtException', err => {
-      logger.error('Uncaught exception', { error: err.message, stack: err.stack });
-      shutdown('uncaughtException');
-    });
-    return server;
-  } catch (err) {
-    logger.error('Server startup failed', { error: err.message, stack: err.stack });
-    await mongo.close();
-    process.exitCode = 1;
   }
+
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('unhandledRejection', reason => {
+    logger.error('Unhandled promise rejection', { error: reason instanceof Error ? reason.message : String(reason) });
+  });
+  process.on('uncaughtException', err => {
+    logger.error('Uncaught exception', { error: err.message, stack: err.stack });
+    shutdown('uncaughtException');
+  });
+  return server;
 }
 
 if (require.main === module) startServer();
