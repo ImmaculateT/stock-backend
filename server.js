@@ -19,6 +19,14 @@ function loadConfig(env = process.env) {
     MOVEMENTS_COLLECTION: env.MOVEMENTS_COLLECTION || 'movements',
     MONGO_CONNECT_TIMEOUT_MS: Number(env.MONGO_CONNECT_TIMEOUT_MS) || 10000,
 
+    // Shared access code. When set, every /inventory call must send
+    // "Authorization: Bearer <code>". Leave empty to run without a login.
+    API_TOKEN: (env.API_TOKEN || '').trim(),
+    // Set PROTECT_ORDERS=true only after orders.html also sends the code.
+    PROTECT_ORDERS: String(env.PROTECT_ORDERS || '').toLowerCase() === 'true',
+    AUTH_FAIL_LIMIT: Number(env.AUTH_FAIL_LIMIT) || 15,
+    AUTH_FAIL_WINDOW_MS: Number(env.AUTH_FAIL_WINDOW_MS) || 10 * 60 * 1000,
+
     PUBLIC_DIR: path.join(__dirname, 'public'),
     BODY_LIMIT: env.BODY_LIMIT || '1mb',
     SHUTDOWN_TIMEOUT_MS: Number(env.SHUTDOWN_TIMEOUT_MS) || 5000,
@@ -26,6 +34,7 @@ function loadConfig(env = process.env) {
     RATE_LIMIT_MAX_PROD: Number(env.RATE_LIMIT_MAX_PROD) || 300,
     RATE_LIMIT_MAX_DEV: Number(env.RATE_LIMIT_MAX_DEV) || 1000,
     MAX_BULK_LINES: Number(env.MAX_BULK_LINES) || 200,
+    MAX_HISTORY: Number(env.MAX_HISTORY) || 5000,
 
     // Must match CATS in inventory.html
     VALID_CATEGORIES: Object.freeze([
@@ -35,7 +44,8 @@ function loadConfig(env = process.env) {
     VALID_ORDER_STATUSES: Object.freeze([
       'pending', 'processing', 'shipped', 'delivered', 'cancelled'
     ]),
-    VALID_MOVEMENT_TYPES: Object.freeze(['in', 'out']),
+    VALID_MOVEMENT_TYPES: Object.freeze(['in', 'out']),                       // bulk-movement bodies
+    MOVEMENT_KINDS: Object.freeze(['in', 'out', 'production', 'count']),      // stored / filterable
 
     CORS_ORIGINS: env.CORS_ORIGINS
       ? env.CORS_ORIGINS.split(',').map(s => s.trim()).filter(Boolean)
@@ -175,7 +185,8 @@ function createMongoRepository(collectionName, mongo, config, logger, label) {
         await safeIndex(c, { kind: 1 }, {});
       }
       if (label === 'movements') {
-        await safeIndex(c, { 'lines.itemId': 1 }, {});
+        await safeIndex(c, { 'lines.itemId': 1, createdAt: -1 }, {});
+        await safeIndex(c, { type: 1, createdAt: -1 }, {});
       }
       if (label === 'orders') {
         await safeIndex(c, { reference: 1 }, {
@@ -196,8 +207,13 @@ function createMongoRepository(collectionName, mongo, config, logger, label) {
       return cursor.toArray();
     },
 
-    async readByItem(itemId, limit = 0) {
-      let cursor = (await coll()).find({ 'lines.itemId': itemId }, { projection: { _id: 0 } }).sort({ createdAt: -1 });
+    // Movement history with optional filters: { itemId, type, since (ISO), limit }
+    async findMovements({ itemId, type, since, limit = 0 } = {}) {
+      const q = {};
+      if (itemId) q['lines.itemId'] = itemId;
+      if (type) q.type = type;
+      if (since) q.createdAt = { $gte: since };
+      let cursor = (await coll()).find(q, { projection: { _id: 0 } }).sort({ createdAt: -1 });
       if (limit > 0) cursor = cursor.limit(limit);
       return cursor.toArray();
     },
@@ -243,6 +259,14 @@ function createMongoRepository(collectionName, mongo, config, logger, label) {
       ));
     },
 
+    // Atomically set the quantity (stock-take). Returns the document as it was BEFORE.
+    async setQuantity(id, quantity, set = {}) {
+      return unwrap(await (await coll()).findOneAndUpdate(
+        { id }, { $set: { ...set, quantity } },
+        { returnDocument: 'before', projection: { _id: 0 } }
+      ));
+    },
+
     // Update a document only if it is not already marked undone
     async claim(id, patch) {
       return unwrap(await (await coll()).findOneAndUpdate(
@@ -271,8 +295,11 @@ function createMemoryRepository(label, logger) {
       const all = newest();
       return limit > 0 ? all.slice(0, limit) : all;
     },
-    async readByItem(itemId, limit = 0) {
-      const all = newest().filter(m => (m.lines || []).some(l => l.itemId === itemId));
+    async findMovements({ itemId, type, since, limit = 0 } = {}) {
+      let all = newest();
+      if (itemId) all = all.filter(m => (m.lines || []).some(l => l.itemId === itemId));
+      if (type) all = all.filter(m => m.type === type);
+      if (since) all = all.filter(m => String(m.createdAt) >= since);
       return limit > 0 ? all.slice(0, limit) : all;
     },
     async findById(id) { return items.get(id) || null; },
@@ -300,6 +327,12 @@ function createMemoryRepository(label, logger) {
       const next = { ...cur, ...set, quantity: round6(qty + delta) };
       items.set(id, next);
       return next;
+    },
+    async setQuantity(id, quantity, set = {}) {
+      const cur = items.get(id);
+      if (!cur) return null;
+      items.set(id, { ...cur, ...set, quantity });
+      return cur;
     },
     async claim(id, patch) {
       const cur = items.get(id);
@@ -347,15 +380,95 @@ function makeReference() {
     '-' + crypto.randomBytes(3).toString('hex').toUpperCase();
 }
 
+// Receipt numbers come from the movement id, so two devices can never clash
+function makeReceiptNo(movementId) {
+  const d = new Date();
+  return 'RC-' + String(d.getFullYear()).slice(-2) +
+    String(d.getMonth() + 1).padStart(2, '0') + String(d.getDate()).padStart(2, '0') +
+    '-' + String(movementId).replace(/-/g, '').slice(0, 5).toUpperCase();
+}
+
+// "Who did it": the page sends the operator's name (URL-encoded) in X-Operator
+function operatorOf(req) {
+  let v = (req.get && req.get('X-Operator')) || '';
+  try { v = decodeURIComponent(v); } catch (_) { /* keep raw */ }
+  return cleanString(v, 60) || 'Unknown';
+}
+
 // Service results: { status, body }. Routers only translate them to HTTP.
 const reply = (body, status = 200) => ({ status, body });
 const problem = (status, error, details) => ({ status, body: details ? { error, details } : { error } });
 
+// Movement sources that change stock but are not purchases or sales (never valued in reports)
+const UNVALUED_SOURCES = ['adjustment', 'edit', 'opening', 'count'];
+
 // ============================================================
-// 6. INVENTORY SERVICE
+// 6. ACCESS CONTROL (shared code)
+// ============================================================
+function createAuth(config, logger) {
+  const expected = Buffer.from(config.API_TOKEN || '');
+  const fails = new Map();   // ip -> { n, first }
+
+  const safeEqual = given => {
+    const b = Buffer.from(String(given));
+    return b.length === expected.length && crypto.timingSafeEqual(b, expected);
+  };
+
+  const blocked = ip => {
+    const f = fails.get(ip);
+    if (!f) return false;
+    if (Date.now() - f.first > config.AUTH_FAIL_WINDOW_MS) { fails.delete(ip); return false; }
+    return f.n >= config.AUTH_FAIL_LIMIT;
+  };
+
+  const noteFail = ip => {
+    const f = fails.get(ip);
+    if (!f || Date.now() - f.first > config.AUTH_FAIL_WINDOW_MS) fails.set(ip, { n: 1, first: Date.now() });
+    else f.n += 1;
+    if (fails.size > 5000) fails.clear();
+  };
+
+  return {
+    enabled: !!config.API_TOKEN,
+    middleware(req, res, next) {
+      if (!config.API_TOKEN || req.method === 'OPTIONS') return next();
+      const ip = req.ip || 'unknown';
+      if (blocked(ip)) {
+        logger.warn('Too many failed access attempts', { ip });
+        return res.status(429).json({ error: 'Too many wrong access codes. Try again in a few minutes.' });
+      }
+      const m = /^Bearer\s+(.+)$/i.exec(req.get('Authorization') || '');
+      if (m && safeEqual(m[1].trim())) return next();
+      noteFail(ip);
+      return res.status(401).json({
+        error: m ? 'Wrong access code' : 'Access code required',
+        details: ['Send the shared access code as "Authorization: Bearer <code>"']
+      });
+    }
+  };
+}
+
+// ============================================================
+// 7. INVENTORY SERVICE
 // ============================================================
 const ITEM_STRINGS = { name: 150, sku: 80, description: 1000, supplier: 150, location: 150, notes: 1000, unit: 40 };
-const ITEM_NUMBERS = { quantity: 0, price: 0, threshold: 10 };   // field: default
+// field: default
+const ITEM_NUMBERS = { quantity: 0, price: 0, cost: 0, threshold: 10, leadTime: 3, reorderQty: 0 };
+
+// recipe: [{ id, per }]  materials needed per 1 unit of a finished product
+function parseRecipe(raw, errors) {
+  if (raw === null || raw === '') return [];
+  if (!Array.isArray(raw)) { errors.push('recipe must be an array'); return []; }
+  if (raw.length > 50) { errors.push('recipe cannot have more than 50 materials'); return []; }
+  const out = [];
+  raw.forEach((r, i) => {
+    const id = isObject(r) ? cleanString(r.id, 100) : '';
+    const per = isObject(r) ? toNumber(r.per, NaN) : NaN;
+    if (!id || !Number.isFinite(per) || per <= 0) { errors.push(`recipe[${i}] needs an id and per > 0`); return; }
+    out.push({ id, per: round6(per) });
+  });
+  return out;
+}
 
 // Reads the item fields out of a request body. partial=true (PUT) only
 // touches the fields that were actually sent.
@@ -376,6 +489,7 @@ function parseItem(body, config, partial) {
   }
   if (body.category !== undefined) out.category = cleanString(body.category, 80);
   if (body.kind !== undefined) out.kind = cleanString(body.kind, 10).toLowerCase();
+  if (body.recipe !== undefined) out.recipe = parseRecipe(body.recipe, errors);
 
   if ('name' in out && !out.name) errors.push('name cannot be empty');
   if ('sku' in out && !out.sku) errors.push('sku cannot be empty');
@@ -395,6 +509,7 @@ function parseItem(body, config, partial) {
     out.location = out.location || '';
     out.notes = out.notes || '';
     out.kind = out.kind || 'raw';
+    out.recipe = out.recipe || [];
     for (const [field, fallback] of Object.entries(ITEM_NUMBERS)) {
       if (out[field] === undefined) out[field] = fallback;
     }
@@ -403,6 +518,10 @@ function parseItem(body, config, partial) {
   return { value: out, errors };
 }
 
+// Signed stock change of a movement line (older movements have no stored delta)
+const lineDelta = (movement, line) =>
+  typeof line.delta === 'number' ? line.delta : (movement.type === 'in' ? line.quantity : -line.quantity);
+
 function createInventoryService({ inventoryRepo, movementsRepo, config, logger }) {
   const skuTaken = async (sku, exceptId) => {
     const hit = await inventoryRepo.findBySku(sku);
@@ -410,7 +529,7 @@ function createInventoryService({ inventoryRepo, movementsRepo, config, logger }
   };
 
   // ---- all-or-nothing stock operations ----
-  // ops: [{ id, delta, price?, priceBefore? }]
+  // ops: [{ id, delta, price?, priceBefore?, set? }]
   async function rollback(done) {
     for (const d of [...done].reverse()) {
       const set = { updatedAt: nowIso() };
@@ -424,7 +543,7 @@ function createInventoryService({ inventoryRepo, movementsRepo, config, logger }
     const done = [];
     try {
       for (const op of ops) {
-        const set = { updatedAt: nowIso() };
+        const set = { updatedAt: nowIso(), ...(op.set || {}) };
         if (op.price !== undefined) set.price = op.price;
         const after = await inventoryRepo.adjust(op.id, op.delta, set, op.delta < 0 ? -op.delta : 0);
         if (!after) { await rollback(done); return { ok: false, failedId: op.id }; }
@@ -437,31 +556,32 @@ function createInventoryService({ inventoryRepo, movementsRepo, config, logger }
     }
   }
 
-  // Best-effort audit entry for quantity changes made through "Edit item",
-  // stock-take, adjustments and production (the page saves those as PUTs).
-  async function logQuantityEdit(before, after) {
+  const baseLine = (item, delta, extra) => ({
+    itemId: item.id, sku: item.sku, name: item.name, unit: item.unit || 'units',
+    quantity: Math.abs(round6(delta)), delta: round6(delta),
+    unitPrice: null, priceBefore: item.price, priceUpdated: false,
+    ...extra
+  });
+
+  async function saveMovement(movement, rollbackDone) {
+    try { await movementsRepo.create(movement); }
+    catch (err) { if (rollbackDone) await rollback(rollbackDone); throw err; }
+  }
+
+  // Best-effort audit entry for single-item changes made outside the main flows
+  async function logSimple(item, delta, { source, note, operator, type }) {
     try {
-      const b = Number(before.quantity) || 0;
-      const a = Number(after.quantity) || 0;
-      const diff = round6(a - b);
-      if (diff === 0) return;
+      if (!delta) return;
       await movementsRepo.create({
-        id: makeId(),
-        type: diff > 0 ? 'in' : 'out',
-        reference: '',
-        note: 'Quantity changed by edit, stock-take or production',
-        source: 'edit',
-        lines: [{
-          itemId: after.id, sku: after.sku, name: after.name, unit: after.unit || 'units',
-          quantity: Math.abs(diff), unitPrice: null,
-          priceBefore: after.price, priceUpdated: false,
-          before: round6(b), after: round6(a)
-        }],
-        undone: false,
-        createdAt: nowIso()
+        id: makeId(), type: type || (delta > 0 ? 'in' : 'out'),
+        reference: '', party: '', note, source, receiptNo: '', operator: operator || 'Unknown',
+        lines: [baseLine(item, delta, {
+          before: round6((Number(item.quantity) || 0) - delta), after: round6(Number(item.quantity) || 0)
+        })],
+        undone: false, createdAt: nowIso()
       });
     } catch (err) {
-      logger.warn('Could not record quantity edit', { id: after && after.id, error: err.message });
+      logger.warn('Could not record stock change', { id: item && item.id, error: err.message });
     }
   }
 
@@ -485,7 +605,7 @@ function createInventoryService({ inventoryRepo, movementsRepo, config, logger }
       return item ? reply(item) : problem(404, 'Inventory item not found');
     },
 
-    async create(body) {
+    async create(body, ctx = {}) {
       if (!isObject(body)) return problem(400, 'Invalid request body', ['Body must be a JSON object']);
       const { value, errors } = parseItem(body, config, false);
       if (errors.length) return problem(400, 'Validation failed', errors);
@@ -498,10 +618,13 @@ function createInventoryService({ inventoryRepo, movementsRepo, config, logger }
         if (err.code === 11000) return problem(409, `SKU "${value.sku}" already exists`, ['sku must be unique']);
         throw err;
       }
+      if (item.quantity > 0) {
+        await logSimple(item, item.quantity, { source: 'opening', note: 'Opening stock', operator: ctx.operator, type: 'in' });
+      }
       return reply(item, 201);
     },
 
-    async update(id, body) {
+    async update(id, body, ctx = {}) {
       if (!isObject(body)) return problem(400, 'Invalid request body', ['Body must be a JSON object']);
       const { value, errors } = parseItem(body, config, true);
       if (errors.length) return problem(400, 'Validation failed', errors);
@@ -519,7 +642,11 @@ function createInventoryService({ inventoryRepo, movementsRepo, config, logger }
         throw err;
       }
       if (!updated) return problem(404, 'Inventory item not found');
-      if ('quantity' in value) await logQuantityEdit(existing, updated);
+      // The page changes quantities through movements; a direct quantity edit is still logged
+      if ('quantity' in value) {
+        const diff = round6((Number(updated.quantity) || 0) - (Number(existing.quantity) || 0));
+        await logSimple(updated, diff, { source: 'edit', note: 'Quantity edited directly', operator: ctx.operator });
+      }
       return reply(updated);
     },
 
@@ -536,15 +663,26 @@ function createInventoryService({ inventoryRepo, movementsRepo, config, logger }
       return reply(undefined, 204);
     },
 
+    // ?limit= ?itemId= ?type=in|out|production|count ?since=ISO-or-YYYY-MM-DD
     async history(query) {
-      const limit = Math.min(200, Math.max(1, toNumber(query.limit, 50)));
+      const limit = Math.min(config.MAX_HISTORY, Math.max(1, toNumber(query.limit, 50)));
       const itemId = cleanString(query.itemId, 100);
-      return reply(itemId ? await movementsRepo.readByItem(itemId, limit) : await movementsRepo.readAll(limit));
+      const type = cleanString(query.type, 20);
+      if (type && !config.MOVEMENT_KINDS.includes(type)) {
+        return problem(400, 'Invalid movement type', [`type must be one of: ${config.MOVEMENT_KINDS.join(', ')}`]);
+      }
+      let since = '';
+      if (query.since) {
+        const d = new Date(cleanString(query.since, 40));
+        if (Number.isNaN(d.getTime())) return problem(400, 'Invalid since date', ['since must be an ISO date']);
+        since = d.toISOString();
+      }
+      return reply(await movementsRepo.findMovements({ itemId, type, since, limit }));
     },
 
-    // Body: { type:'in'|'out', reference?, note?, source?,
+    // Body: { type:'in'|'out', reference?, party?, note?, source?,
     //         lines:[{ id, quantity, price?, updatePrice? }] }
-    async bulkMovement(body) {
+    async bulkMovement(body, ctx = {}) {
       if (!isObject(body)) return problem(400, 'Invalid request body', ['Body must be a JSON object']);
 
       const errors = [];
@@ -576,6 +714,10 @@ function createInventoryService({ inventoryRepo, movementsRepo, config, logger }
       });
       if (errors.length) return problem(400, 'Validation failed', errors);
 
+      const source = cleanString(body.source, 50) || 'api';
+      const party = cleanString(body.party, 150);
+      const valued = !UNVALUED_SOURCES.includes(source);
+
       // Check everything before touching anything
       const missing = [], insufficient = [], ops = [], lines = [];
       for (const entry of merged.values()) {
@@ -587,18 +729,15 @@ function createInventoryService({ inventoryRepo, movementsRepo, config, logger }
         }
         const setPrice = type === 'in' && entry.updatePrice &&
           entry.unitPrice !== undefined && Number(entry.unitPrice) !== Number(item.price);
-        ops.push({
-          id: item.id,
-          delta: type === 'in' ? entry.quantity : -entry.quantity,
-          price: setPrice ? entry.unitPrice : undefined,
-          priceBefore: item.price
-        });
-        lines.push({
-          itemId: item.id, sku: item.sku, name: item.name, unit: item.unit || 'units',
-          quantity: entry.quantity,
+        const delta = type === 'in' ? entry.quantity : -entry.quantity;
+        const op = { id: item.id, delta, price: setPrice ? entry.unitPrice : undefined, priceBefore: item.price };
+        // First time we learn who supplies an item, remember it (never overwrite)
+        if (type === 'in' && valued && party && !item.supplier) op.set = { supplier: party };
+        ops.push(op);
+        lines.push(baseLine(item, delta, {
           unitPrice: entry.unitPrice !== undefined ? entry.unitPrice : null,
-          priceBefore: item.price, priceUpdated: !!setPrice
-        });
+          priceUpdated: !!setPrice
+        }));
       }
       if (missing.length) return problem(404, 'Some items were not found', missing);
       if (insufficient.length) return problem(409, 'Insufficient stock', insufficient);
@@ -611,20 +750,176 @@ function createInventoryService({ inventoryRepo, movementsRepo, config, logger }
         line.before = round6(line.after - ops[i].delta);
       });
 
+      const id = makeId();
       const movement = {
-        id: makeId(), type,
+        id, type,
         reference: cleanString(body.reference, 100),
+        party,
         note: cleanString(body.note, 1000),
-        source: cleanString(body.source, 50) || 'api',
+        source,
+        receiptNo: type === 'out' && valued ? makeReceiptNo(id) : '',
+        operator: ctx.operator || 'Unknown',
         lines, undone: false, createdAt: nowIso()
       };
-      try { await movementsRepo.create(movement); }
-      catch (err) { await rollback(result.done); throw err; }
+      await saveMovement(movement, result.done);
 
       return reply({ success: true, movement, items: result.done.map(d => d.after) }, 201);
     },
 
-    async undo(movementId) {
+    // Body: { productId, quantity, note?, reference?, saveRecipe?,
+    //         materials:[{ id, per?, used? }] }
+    // Materials are deducted and the product added in ONE all-or-nothing step.
+    async production(body, ctx = {}) {
+      if (!isObject(body)) return problem(400, 'Invalid request body', ['Body must be a JSON object']);
+
+      const errors = [];
+      const productId = cleanString(body.productId, 100);
+      const quantity = toNumber(body.quantity, NaN);
+      if (!productId) errors.push('productId is required');
+      if (!Number.isFinite(quantity) || quantity <= 0) errors.push('quantity must be a number > 0');
+      if (!Array.isArray(body.materials) || !body.materials.length) errors.push('materials must be a non-empty array');
+      else if (body.materials.length > config.MAX_BULK_LINES) errors.push(`materials cannot exceed ${config.MAX_BULK_LINES}`);
+      if (errors.length) return problem(400, 'Validation failed', errors);
+
+      const merged = new Map();
+      body.materials.forEach((m, i) => {
+        if (!isObject(m)) { errors.push(`materials[${i}] must be an object`); return; }
+        const id = cleanString(m.id, 100);
+        const per = m.per === undefined || m.per === null || m.per === '' ? undefined : toNumber(m.per, NaN);
+        const usedRaw = m.used === undefined || m.used === null || m.used === '' ? undefined : toNumber(m.used, NaN);
+        if (!id) errors.push(`materials[${i}].id is required`);
+        if (id === productId) errors.push(`materials[${i}] cannot be the product itself`);
+        if (per !== undefined && (!Number.isFinite(per) || per <= 0)) errors.push(`materials[${i}].per must be > 0`);
+        if (usedRaw !== undefined && (!Number.isFinite(usedRaw) || usedRaw <= 0)) errors.push(`materials[${i}].used must be > 0`);
+        if (per === undefined && usedRaw === undefined) errors.push(`materials[${i}] needs per or used`);
+        if (errors.length) return;
+        const expected = per !== undefined ? round6(quantity * per) : usedRaw;
+        const used = usedRaw !== undefined ? usedRaw : expected;
+        const e = merged.get(id) || { id, expected: 0, used: 0, per: 0, perOk: true };
+        e.expected = round6(e.expected + expected);
+        e.used = round6(e.used + used);
+        if (per !== undefined) e.per = round6(e.per + per); else e.perOk = false;
+        merged.set(id, e);
+      });
+      if (errors.length) return problem(400, 'Validation failed', errors);
+
+      const product = await inventoryRepo.findById(productId);
+      if (!product) return problem(404, 'Product not found', [`item ${productId} not found`]);
+
+      const missing = [], insufficient = [], ops = [], lines = [];
+      for (const e of merged.values()) {
+        const item = await inventoryRepo.findById(e.id);
+        if (!item) { missing.push(`material ${e.id} not found`); continue; }
+        const current = Number(item.quantity) || 0;
+        if (e.used > current) insufficient.push(`${item.name}: need ${e.used}, have ${current}`);
+        ops.push({ id: item.id, delta: -e.used, priceBefore: item.price });
+        lines.push(baseLine(item, -e.used, {
+          role: 'material', unitPrice: Number(item.price) || 0,
+          expected: e.expected, waste: round6(e.used - e.expected)
+        }));
+      }
+      if (missing.length) return problem(404, 'Some materials were not found', missing);
+      if (insufficient.length) return problem(409, 'Insufficient stock', insufficient);
+
+      // Remember the recipe on the product when every material came with a per-unit amount
+      const productOp = { id: product.id, delta: quantity, priceBefore: product.price };
+      if (body.saveRecipe === true && [...merged.values()].every(e => e.perOk && e.per > 0)) {
+        productOp.set = { recipe: [...merged.values()].map(e => ({ id: e.id, per: e.per })) };
+      }
+      ops.push(productOp);
+      lines.push(baseLine(product, quantity, {
+        role: 'product', unitPrice: Number(product.cost) > 0 ? Number(product.cost) : (Number(product.price) || 0)
+      }));
+
+      const result = await applyOps(ops);
+      if (!result.ok) return problem(409, 'Stock changed while saving. Nothing was updated. Please retry.');
+
+      lines.forEach((line, i) => {
+        line.after = round6(Number(result.done[i].after.quantity) || 0);
+        line.before = round6(line.after - ops[i].delta);
+      });
+
+      const movement = {
+        id: makeId(), type: 'production',
+        reference: cleanString(body.reference, 100),
+        party: '',
+        note: cleanString(body.note, 1000),
+        source: 'production', receiptNo: '',
+        operator: ctx.operator || 'Unknown',
+        lines, undone: false, createdAt: nowIso()
+      };
+      await saveMovement(movement, result.done);
+
+      return reply({ success: true, movement, items: result.done.map(d => d.after) }, 201);
+    },
+
+    // Body: { note?, counts:[{ id, counted }] }
+    // counted = what was physically counted. The server compares it with the LIVE
+    // quantity, so another person's movement during the count is never lost silently.
+    async stockTake(body, ctx = {}) {
+      if (!isObject(body)) return problem(400, 'Invalid request body', ['Body must be a JSON object']);
+
+      const errors = [];
+      if (!Array.isArray(body.counts) || !body.counts.length) errors.push('counts must be a non-empty array');
+      else if (body.counts.length > config.MAX_BULK_LINES) errors.push(`counts cannot exceed ${config.MAX_BULK_LINES}`);
+      if (errors.length) return problem(400, 'Validation failed', errors);
+
+      const counts = new Map();
+      body.counts.forEach((c, i) => {
+        const id = isObject(c) ? cleanString(c.id, 100) : '';
+        const counted = isObject(c) ? toNumber(c.counted, NaN) : NaN;
+        if (!id) errors.push(`counts[${i}].id is required`);
+        if (!Number.isFinite(counted) || counted < 0) errors.push(`counts[${i}].counted must be a number >= 0`);
+        if (!errors.length) counts.set(id, round6(counted));
+      });
+      if (errors.length) return problem(400, 'Validation failed', errors);
+
+      const missing = [];
+      for (const id of counts.keys()) {
+        if (!(await inventoryRepo.findById(id))) missing.push(`item ${id} not found`);
+      }
+      if (missing.length) return problem(404, 'Some items were not found', missing);
+
+      const done = [];   // { item (as before), counted, delta }
+      const undoAll = async () => {
+        for (const d of [...done].reverse()) {
+          if (!d.delta) continue;
+          try { await inventoryRepo.adjust(d.item.id, -d.delta, { updatedAt: nowIso() }, 0); }
+          catch (err) { logger.error('Stock-take rollback failed', { id: d.item.id, error: err.message }); }
+        }
+      };
+
+      try {
+        for (const [id, counted] of counts) {
+          const before = await inventoryRepo.setQuantity(id, counted, { updatedAt: nowIso() });
+          if (!before) { await undoAll(); return problem(404, 'An item was deleted during the count', [`item ${id} not found`]); }
+          done.push({ item: before, counted, delta: round6(counted - (Number(before.quantity) || 0)) });
+        }
+      } catch (err) { await undoAll(); throw err; }
+
+      const changed = done.filter(d => d.delta !== 0);
+      let movement = null;
+      if (changed.length) {
+        movement = {
+          id: makeId(), type: 'count',
+          reference: '', party: '',
+          note: cleanString(body.note, 1000) || 'Stock-take',
+          source: 'count', receiptNo: '',
+          operator: ctx.operator || 'Unknown',
+          lines: changed.map(d => baseLine(d.item, d.delta, {
+            before: round6(Number(d.item.quantity) || 0), after: d.counted, counted: d.counted
+          })),
+          undone: false, createdAt: nowIso()
+        };
+        try { await movementsRepo.create(movement); }
+        catch (err) { await undoAll(); throw err; }
+      }
+
+      const items = done.map(d => ({ ...d.item, quantity: d.counted, updatedAt: nowIso() }));
+      return reply({ success: true, movement, changed: changed.length, items }, 201);
+    },
+
+    async undo(movementId, ctx = {}) {
       const movement = await movementsRepo.findById(movementId);
       if (!movement) return problem(404, 'Movement not found');
       if (movement.undone) return problem(409, 'This movement was already undone');
@@ -633,7 +928,7 @@ function createInventoryService({ inventoryRepo, movementsRepo, config, logger }
       for (const line of movement.lines || []) {
         const item = await inventoryRepo.findById(line.itemId);
         if (!item) { problems.push(`${line.name} no longer exists`); continue; }
-        const delta = movement.type === 'in' ? -line.quantity : line.quantity;
+        const delta = round6(-lineDelta(movement, line));
         const restorePrice = line.priceUpdated && Number(item.price) === Number(line.unitPrice);
         ops.push({ id: item.id, delta, price: restorePrice ? line.priceBefore : undefined, priceBefore: item.price });
         if (delta < 0 && (Number(item.quantity) || 0) < -delta) {
@@ -643,12 +938,14 @@ function createInventoryService({ inventoryRepo, movementsRepo, config, logger }
       if (problems.length) return problem(409, 'Cannot undo this movement', problems);
 
       // Claim first so a double click can never undo twice
-      const claimed = await movementsRepo.claim(movement.id, { undone: true, undoneAt: nowIso() });
+      const claimed = await movementsRepo.claim(movement.id, {
+        undone: true, undoneAt: nowIso(), undoneBy: ctx.operator || 'Unknown'
+      });
       if (!claimed) return problem(409, 'This movement was already undone');
 
       const result = await applyOps(ops);
       if (!result.ok) {
-        await movementsRepo.update(movement.id, { undone: false, undoneAt: null });
+        await movementsRepo.update(movement.id, { undone: false, undoneAt: null, undoneBy: null });
         return problem(409, 'Stock changed while undoing. Nothing was changed. Please retry.');
       }
       return reply({ success: true, movement: claimed, items: result.done.map(d => d.after) });
@@ -657,7 +954,7 @@ function createInventoryService({ inventoryRepo, movementsRepo, config, logger }
 }
 
 // ============================================================
-// 7. ORDERS SERVICE (unchanged behaviour)
+// 8. ORDERS SERVICE (unchanged behaviour)
 // ============================================================
 function parseOrder(body, config, partial) {
   const errors = [];
@@ -751,12 +1048,13 @@ function createOrdersService({ ordersRepo, config }) {
 }
 
 // ============================================================
-// 8. ROUTERS (thin: HTTP in, service call, HTTP out)
+// 9. ROUTERS (thin: HTTP in, service call, HTTP out)
 // ============================================================
 function buildRouters(express, inventory, orders) {
   const handle = fn => async (req, res, next) => {
     try {
-      const r = await fn(req);
+      const ctx = { operator: operatorOf(req) };
+      const r = await fn(req, ctx);
       res.status(r.status);
       if (r.body === undefined) res.end(); else res.json(r.body);
     } catch (err) { next(err); }
@@ -765,13 +1063,15 @@ function buildRouters(express, inventory, orders) {
   // Order matters: fixed paths must come before '/:id'
   const inv = express.Router();
   inv.get('/movements', handle(r => inventory.history(r.query)));
-  inv.post('/movements/:id/undo', handle(r => inventory.undo(r.params.id)));
-  inv.post('/bulk-movement', handle(r => inventory.bulkMovement(r.body)));
+  inv.post('/movements/:id/undo', handle((r, c) => inventory.undo(r.params.id, c)));
+  inv.post('/bulk-movement', handle((r, c) => inventory.bulkMovement(r.body, c)));
+  inv.post('/production', handle((r, c) => inventory.production(r.body, c)));
+  inv.post('/stock-take', handle((r, c) => inventory.stockTake(r.body, c)));
   inv.get('/', handle(r => inventory.list(r.query)));
-  inv.post('/', handle(r => inventory.create(r.body)));
+  inv.post('/', handle((r, c) => inventory.create(r.body, c)));
   inv.delete('/', handle(() => inventory.clear()));
   inv.get('/:id', handle(r => inventory.get(r.params.id)));
-  inv.put('/:id', handle(r => inventory.update(r.params.id, r.body)));
+  inv.put('/:id', handle((r, c) => inventory.update(r.params.id, r.body, c)));
   inv.delete('/:id', handle(r => inventory.remove(r.params.id)));
 
   const ord = express.Router();
@@ -787,7 +1087,7 @@ function buildRouters(express, inventory, orders) {
 }
 
 // ============================================================
-// 9. APPLICATION FACTORY
+// 10. APPLICATION FACTORY
 // ============================================================
 // deps.repos lets tests inject in-memory repositories (no MongoDB needed)
 function createApp(config, deps = {}) {
@@ -820,6 +1120,7 @@ function createApp(config, deps = {}) {
   });
   const orders = createOrdersService({ ordersRepo: repos.orders, config });
   const { inv, ord } = buildRouters(express, inventory, orders);
+  const auth = createAuth(config, logger);
 
   const app = express();
   app.disable('x-powered-by');
@@ -829,7 +1130,7 @@ function createApp(config, deps = {}) {
   app.use(cors({
     origin: config.CORS_ORIGINS.includes('*') ? '*' : config.CORS_ORIGINS,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Accept', 'Authorization'],
+    allowedHeaders: ['Content-Type', 'Accept', 'Authorization', 'X-Operator'],
     maxAge: 86400,
     credentials: !config.CORS_ORIGINS.includes('*')
   }));
@@ -877,13 +1178,16 @@ function createApp(config, deps = {}) {
     res.json({
       success: true,
       message: 'Maricopa Inventory and Orders API',
-      version: '1.3.0',
+      version: '2.0.0',
+      authRequired: auth.enabled,
       endpoints: {
         health: '/health',
         inventory: '/inventory  (?search= ?category= ?kind=raw|fin)',
         orders: '/orders',
         bulkMovement: 'POST /inventory/bulk-movement',
-        movements: 'GET /inventory/movements  (?limit= ?itemId=)',
+        production: 'POST /inventory/production',
+        stockTake: 'POST /inventory/stock-take',
+        movements: 'GET /inventory/movements  (?limit= ?itemId= ?type= ?since=)',
         undoMovement: 'POST /inventory/movements/:id/undo',
         metrics: '/api/metrics'
       }
@@ -898,8 +1202,14 @@ function createApp(config, deps = {}) {
     res.status(503).json({ error: 'Server is starting up. Try again in a few seconds.', details: ['database not ready'] });
   };
 
+  // Access code: always on inventory; on orders only when PROTECT_ORDERS=true
+  const inventoryPaths = ['/api/inventory', '/inventory'];
+  const orderPaths = ['/api/orders', '/orders'];
+  app.use(inventoryPaths, auth.middleware);
+  if (config.PROTECT_ORDERS) app.use(orderPaths, auth.middleware);
+  app.use([...inventoryPaths, ...orderPaths], requireDb);
+
   // Mounted twice: /api/* and the bare paths the page calls
-  app.use(['/api/inventory', '/api/orders', '/inventory', '/orders'], requireDb);
   app.use('/api/inventory', inv);
   app.use('/api/orders', ord);
   app.use('/inventory', inv);
@@ -947,18 +1257,22 @@ function createApp(config, deps = {}) {
     logger.info('Database initialisation completed');
   }
 
-  return { app, mongo, logger, metrics, state, initialiseDatabase, services: { inventory, orders } };
+  return { app, mongo, logger, metrics, state, auth, initialiseDatabase, services: { inventory, orders } };
 }
 
 // ============================================================
-// 10. SERVER STARTUP + GRACEFUL SHUTDOWN
+// 11. SERVER STARTUP + GRACEFUL SHUTDOWN
 // ============================================================
 async function startServer() {
   let config;
   try { config = loadConfig(); }
   catch (err) { console.error('Configuration error: ' + err.message); process.exit(1); }
 
-  const { app, mongo, logger, state, initialiseDatabase } = createApp(config);
+  const { app, mongo, logger, state, auth, initialiseDatabase } = createApp(config);
+
+  if (!auth.enabled) {
+    logger.warn('API_TOKEN is not set: the inventory API is open to anyone with the URL. Set API_TOKEN to require an access code.');
+  }
 
   // Listen first so the host (Render) sees the port open right away;
   // the database connects in the background and retries until it works.
@@ -1016,6 +1330,6 @@ if (require.main === module) startServer();
 module.exports = {
   loadConfig, createApp, startServer,
   createMongoRepository, createMemoryRepository,
-  createInventoryService, createOrdersService,
-  escapeRegex, makeId, makeReference
+  createInventoryService, createOrdersService, createAuth,
+  escapeRegex, makeId, makeReference, makeReceiptNo
 };
